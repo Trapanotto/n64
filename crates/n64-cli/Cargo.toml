@@ -1,0 +1,7 @@
+[package]
+name = "n64-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+n64-core = { path = "../n64-core" }

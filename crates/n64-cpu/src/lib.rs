@@ -1,0 +1,437 @@
+//! NEC VR4300 (MIPS III) — cycle-accurate 5-stage pipeline model.
+//!
+//! Pipeline model
+//! --------------
+//! Every call to [`Cpu::cycle`] advances the pipeline by one PClock. The five
+//! stages are evaluated in reverse order (WB, DC, EX, RF, IC) over explicit
+//! inter-stage latches, which gives natural forwarding and lets an exception
+//! raised in a later stage squash the younger instructions behind it:
+//!
+//! * **IC** – virtual→physical translation of the fetch PC (faults are carried
+//!   down the pipe and raised precisely when the instruction reaches EX).
+//! * **RF** – instruction cache access / bus read of the instruction word.
+//! * **EX** – decode and execute. ALU results are committed here; branches
+//!   resolve here (the delay slot is in RF at that moment and the target is
+//!   fetched by IC in the same cycle, so taken branches cost nothing extra).
+//!   Interrupts are sampled here, before the instruction executes.
+//! * **DC** – data translation, data-cache timing and the bus access; loads
+//!   commit their destination register here.
+//! * **WB** – has no observable effect (results are already committed), so it
+//!   is not modelled separately.
+//!
+//! Stalls (load-use interlock, MULT/DIV, FPU latencies, cache misses, external
+//! [`Cpu::stall`] requests) freeze the whole pipeline for N cycles while CP0
+//! Count keeps running (it increments every 2nd PClock).
+//!
+//! Caches are modelled for *timing only* (tags, valid and dirty bits — data
+//! always goes straight to the bus). See `cache.rs`.
+
+use n64_common::Bus;
+
+mod cache;
+mod cop0;
+mod exec;
+mod fpu;
+mod mem;
+#[cfg(test)]
+mod tests;
+
+pub use cache::{DCACHE_FILL_PENALTY, DCACHE_WRITEBACK_PENALTY, ICACHE_FILL_PENALTY};
+pub use cop0::TlbEntry;
+
+/// CP0 register indices (for [`Cpu::cp0_reg`] / [`Cpu::set_cp0_reg`]).
+pub mod cp0 {
+    pub const INDEX: usize = 0;
+    pub const RANDOM: usize = 1;
+    pub const ENTRYLO0: usize = 2;
+    pub const ENTRYLO1: usize = 3;
+    pub const CONTEXT: usize = 4;
+    pub const PAGEMASK: usize = 5;
+    pub const WIRED: usize = 6;
+    pub const BADVADDR: usize = 8;
+    pub const COUNT: usize = 9;
+    pub const ENTRYHI: usize = 10;
+    pub const COMPARE: usize = 11;
+    pub const STATUS: usize = 12;
+    pub const CAUSE: usize = 13;
+    pub const EPC: usize = 14;
+    pub const PRID: usize = 15;
+    pub const CONFIG: usize = 16;
+    pub const LLADDR: usize = 17;
+    pub const WATCHLO: usize = 18;
+    pub const WATCHHI: usize = 19;
+    pub const XCONTEXT: usize = 20;
+    pub const PERR: usize = 26;
+    pub const CACHEERR: usize = 27;
+    pub const TAGLO: usize = 28;
+    pub const TAGHI: usize = 29;
+    pub const ERROREPC: usize = 30;
+}
+
+/// Fetch fault codes carried down the pipe.
+pub(crate) const FAULT_NONE: u8 = 0;
+
+/// IC → RF latch.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct IcRf {
+    pub valid: bool,
+    pub bd: bool,
+    pub cached: bool,
+    pub fault: u8,
+    pub paddr: u32,
+    pub pc: u64,
+}
+
+/// RF → EX latch.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RfEx {
+    pub valid: bool,
+    pub bd: bool,
+    pub fault: u8,
+    pub inst: u32,
+    pub pc: u64,
+}
+
+/// EX → DC latch (memory operation descriptor).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ExDc {
+    pub valid: bool,
+    pub bd: bool,
+    pub op: u8,
+    pub rt: u8,
+    pub pc: u64,
+    pub vaddr: u64,
+    pub data: u64,
+}
+
+pub struct Cpu {
+    pub(crate) gpr: [u64; 32],
+    pub(crate) hi: u64,
+    pub(crate) lo: u64,
+    pub(crate) cp0: [u64; 32],
+    pub(crate) cp0_latch: u64,
+    pub(crate) ll_bit: bool,
+    pub(crate) fpr: [u64; 32],
+    pub(crate) fcr31: u32,
+    pub(crate) cop2_latch: u64,
+    pub(crate) tlb: [TlbEntry; 32],
+    /// Last matching TLB entry for (fetch, data) — lookup accelerator only.
+    pub(crate) tlb_last: [usize; 2],
+    pub(crate) itag: [u32; 512],
+    pub(crate) dtag: [u32; 512],
+    /// Next fetch address (IC stage PC).
+    pub(crate) pc: u64,
+    pub(crate) icrf: IcRf,
+    pub(crate) rfex: RfEx,
+    pub(crate) exdc: ExDc,
+    pub(crate) stall: u32,
+    count_phase: bool,
+    pub(crate) irq_lines: u8,
+    cycles: u64,
+}
+
+impl Default for Cpu {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Cpu {
+    pub fn new() -> Self {
+        let mut cpu = Self {
+            gpr: [0; 32],
+            hi: 0,
+            lo: 0,
+            cp0: [0; 32],
+            cp0_latch: 0,
+            ll_bit: false,
+            fpr: [0; 32],
+            fcr31: 0,
+            cop2_latch: 0,
+            tlb: [TlbEntry::default(); 32],
+            tlb_last: [0; 2],
+            itag: [0; 512],
+            dtag: [0; 512],
+            pc: 0,
+            icrf: IcRf::default(),
+            rfex: RfEx::default(),
+            exdc: ExDc::default(),
+            stall: 0,
+            count_phase: false,
+            irq_lines: 0,
+            cycles: 0,
+        };
+        cpu.reset();
+        cpu
+    }
+
+    /// Cold reset. PC = 0xFFFF_FFFF_BFC0_0000, pipeline empty.
+    pub fn reset(&mut self) {
+        self.gpr = [0; 32];
+        self.hi = 0;
+        self.lo = 0;
+        self.cp0 = [0; 32];
+        self.cp0[cp0::RANDOM] = 31;
+        self.cp0[cp0::STATUS] = 0x0040_0004; // BEV | ERL
+        self.cp0[cp0::PRID] = 0x0B22;
+        self.cp0[cp0::CONFIG] = 0x7006_E463;
+        self.cp0_latch = 0;
+        self.ll_bit = false;
+        self.fpr = [0; 32];
+        self.fcr31 = 0;
+        self.cop2_latch = 0;
+        self.tlb = [TlbEntry::default(); 32];
+        self.tlb_last = [0; 2];
+        self.itag = [0; 512];
+        self.dtag = [0; 512];
+        self.count_phase = false;
+        self.cycles = 0;
+        self.flush(0xFFFF_FFFF_BFC0_0000);
+    }
+
+    fn flush(&mut self, pc: u64) {
+        self.pc = pc;
+        self.icrf = IcRf::default();
+        self.rfex = RfEx::default();
+        self.exdc = ExDc::default();
+        self.stall = 0;
+    }
+
+    /// Advance the pipeline by exactly one PClock cycle.
+    #[inline]
+    pub fn cycle<B: Bus>(&mut self, bus: &mut B) {
+        self.cycles += 1;
+        self.count_phase = !self.count_phase;
+        if !self.count_phase {
+            let c = (self.cp0[cp0::COUNT] as u32).wrapping_add(1);
+            self.cp0[cp0::COUNT] = c as u64;
+            if c == self.cp0[cp0::COMPARE] as u32 {
+                self.cp0[cp0::CAUSE] |= 0x8000;
+            }
+        }
+        if self.stall != 0 {
+            self.stall -= 1;
+            return;
+        }
+        self.advance(bus);
+    }
+
+    #[inline]
+    fn advance<B: Bus>(&mut self, bus: &mut B) {
+        // Random decrements once per pipeline cycle within [Wired, 31].
+        let wired = self.cp0[cp0::WIRED] as u32 & 63;
+        let r = self.cp0[cp0::RANDOM] as u32;
+        self.cp0[cp0::RANDOM] = if r == wired { 31 } else { r.wrapping_sub(1) & 63 } as u64;
+
+        // DC
+        if self.exdc.valid {
+            let l = self.exdc;
+            self.exdc.valid = false;
+            self.dc_stage(bus, l);
+        }
+        // EX
+        if self.rfex.valid {
+            let l = self.rfex;
+            self.rfex.valid = false;
+            self.ex_stage(l);
+        }
+        // RF
+        if self.icrf.valid {
+            let l = self.icrf;
+            self.icrf.valid = false;
+            self.rf_stage(bus, l);
+        }
+        // IC
+        self.ic_stage();
+
+        // Load-use interlock: the instruction now in RF→EX needs the result
+        // of the load now in EX→DC; the data is only available after DC.
+        if self.exdc.valid
+            && self.exdc.op != 0
+            && self.exdc.op < mem::op::SB
+            && self.rfex.valid
+            && self.load_use(self.exdc.op, self.exdc.rt as u32, self.rfex.inst)
+        {
+            self.stall += 1;
+        }
+    }
+
+    #[inline]
+    fn ic_stage(&mut self) {
+        let pc = self.pc;
+        self.pc = pc.wrapping_add(4);
+        let mut l = IcRf { valid: true, bd: false, cached: false, fault: FAULT_NONE, paddr: 0, pc };
+        if pc & 3 != 0 {
+            l.fault = cop0::TErr::AddrErr as u8;
+        } else {
+            match self.translate(pc, false, 0) {
+                Ok((pa, c)) => {
+                    l.paddr = pa;
+                    l.cached = c;
+                }
+                Err(e) => l.fault = e as u8,
+            }
+        }
+        self.icrf = l;
+    }
+
+    #[inline]
+    fn rf_stage<B: Bus>(&mut self, bus: &mut B, l: IcRf) {
+        let mut out = RfEx { valid: true, bd: l.bd, fault: l.fault, inst: 0, pc: l.pc };
+        if l.fault == FAULT_NONE {
+            if l.cached {
+                self.icache_fetch(l.paddr, l.pc);
+            }
+            out.inst = bus.read_u32(l.paddr);
+        }
+        self.rfex = out;
+    }
+
+    #[inline]
+    fn ex_stage(&mut self, l: RfEx) {
+        if l.fault != FAULT_NONE {
+            let e = cop0::TErr::from_u8(l.fault);
+            self.raise_tlb(e, l.pc, false, l.pc, l.bd);
+            return;
+        }
+        let st = self.cp0[cp0::STATUS];
+        if st & 7 == 1 && (st & self.cause_with_lines() & 0xFF00) != 0 {
+            self.exception(cop0::EXC_INT, l.pc, l.bd, 0, 0x180);
+            return;
+        }
+        self.execute(l.inst, l.pc, l.bd);
+    }
+
+    #[inline]
+    pub(crate) fn cause_with_lines(&self) -> u64 {
+        self.cp0[cp0::CAUSE] | ((self.irq_lines as u64 & 0x1F) << 10)
+    }
+
+    /// External interrupt lines. `line` 0..=4 maps to Cause.IP2..IP6.
+    /// Line 0 is the RCP (MI) interrupt. Level-triggered.
+    pub fn set_irq(&mut self, line: u8, asserted: bool) {
+        if asserted {
+            self.irq_lines |= 1 << line;
+        } else {
+            self.irq_lines &= !(1 << line);
+        }
+    }
+
+    /// Address of the next instruction to be fetched.
+    pub fn pc(&self) -> u64 {
+        self.pc
+    }
+
+    /// Flush the pipeline and continue fetching at `pc` (used by HLE boot).
+    pub fn set_pc(&mut self, pc: u64) {
+        self.flush(pc);
+    }
+
+    pub fn gpr(&self, index: usize) -> u64 {
+        self.gpr[index]
+    }
+
+    pub fn set_gpr(&mut self, index: usize, value: u64) {
+        if index != 0 {
+            self.gpr[index] = value;
+        }
+    }
+
+    /// Raw CP0 register access (used by HLE boot and debugging).
+    /// Cause includes the current external interrupt lines (IP2..IP6).
+    pub fn cp0_reg(&self, index: usize) -> u64 {
+        if index == cp0::CAUSE {
+            self.cause_with_lines()
+        } else {
+            self.cp0[index]
+        }
+    }
+
+    /// Raw CP0 register write: no write masks or side effects (except that
+    /// Cause IP2..IP6 always reflect the external lines).
+    pub fn set_cp0_reg(&mut self, index: usize, value: u64) {
+        if index == cp0::CAUSE {
+            self.cp0[index] = value & !0x7C00;
+        } else {
+            self.cp0[index] = value;
+        }
+    }
+
+    /// Total PClock cycles executed since reset.
+    pub fn cycles(&self) -> u64 {
+        self.cycles
+    }
+
+    // ----- additional public API -----
+
+    /// Freeze the pipeline for `cycles` additional PClocks (Count keeps
+    /// running). Intended for the system crate to charge bus/device latency
+    /// (e.g. uncached RDRAM / PI accesses) that the CPU itself doesn't know.
+    pub fn stall(&mut self, cycles: u32) {
+        self.stall = self.stall.saturating_add(cycles);
+    }
+
+    /// Remaining stall cycles before the pipeline advances again.
+    pub fn stall_cycles(&self) -> u32 {
+        self.stall
+    }
+
+    pub fn hi(&self) -> u64 {
+        self.hi
+    }
+    pub fn lo(&self) -> u64 {
+        self.lo
+    }
+    pub fn set_hi(&mut self, v: u64) {
+        self.hi = v;
+    }
+    pub fn set_lo(&mut self, v: u64) {
+        self.lo = v;
+    }
+
+    /// Raw 64-bit FPR storage (index 0..32, independent of Status.FR).
+    pub fn fpr(&self, index: usize) -> u64 {
+        self.fpr[index]
+    }
+    pub fn set_fpr(&mut self, index: usize, value: u64) {
+        self.fpr[index] = value;
+    }
+    pub fn fcr31(&self) -> u32 {
+        self.fcr31
+    }
+    pub fn set_fcr31(&mut self, v: u32) {
+        self.fcr31 = v & fpu::FCR31_MASK;
+    }
+
+    /// TLB entry (for debuggers).
+    pub fn tlb_entry(&self, index: usize) -> TlbEntry {
+        self.tlb[index & 31]
+    }
+
+    /// Translate a virtual address with the current CP0 state without side
+    /// effects on CP0 (debugger / HLE helper). Returns (paddr, cached).
+    pub fn translate_debug(&mut self, vaddr: u64) -> Option<(u32, bool)> {
+        self.translate(vaddr, false, 1).ok()
+    }
+
+    /// PC of the instruction currently in the EX stage input latch, if any.
+    pub fn ex_pc(&self) -> Option<u64> {
+        if self.rfex.valid {
+            Some(self.rfex.pc)
+        } else {
+            None
+        }
+    }
+
+    /// True when an interrupt would be taken (IE=1, EXL=0, ERL=0, IP&IM≠0).
+    pub fn interrupt_pending(&self) -> bool {
+        let st = self.cp0[cp0::STATUS];
+        st & 7 == 1 && (st & self.cause_with_lines() & 0xFF00) != 0
+    }
+
+    #[inline]
+    pub(crate) fn wgpr(&mut self, r: usize, v: u64) {
+        self.gpr[r] = v;
+        self.gpr[0] = 0;
+    }
+}

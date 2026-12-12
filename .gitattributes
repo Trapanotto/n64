@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.N64 binary
+*.z64 binary
+*.wasm binary

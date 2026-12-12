@@ -1,0 +1,399 @@
+//! The bus side of the machine: physical memory map, MMIO dispatch, devices.
+
+use crate::ai::Ai;
+use crate::cart::Cartridge;
+use crate::mi::Mi;
+use crate::pi::Pi;
+use crate::si::Si;
+use crate::vi::Vi;
+use n64_common::*;
+use n64_rdp::Rdp;
+use n64_rsp::{Rsp, RspHost};
+
+pub const EV_VI: usize = 0;
+pub const EV_AI: usize = 1;
+pub const EV_PI: usize = 2;
+pub const EV_SI: usize = 3;
+pub const NEVER: u64 = u64::MAX;
+
+const ISV_BASE: u32 = 0x13FF_0000;
+
+pub struct System {
+    /// CPU cycles elapsed (incremented after each `cpu.cycle`).
+    pub now: u64,
+    pub next_event: u64,
+    pub ev: [u64; 4],
+    pub rdram: Vec<u8>,
+    pub rsp: Rsp,
+    pub rdp: Rdp,
+    pub mi: Mi,
+    pub vi: Vi,
+    pub ai: Ai,
+    pub pi: Pi,
+    pub si: Si,
+    pub ri: [u32; 8],
+    pub rdram_regs: [u32; 16],
+    pub dps: [u32; 4],
+    pub sp_ibist: u32,
+    pub cart: Cartridge,
+    pub sram: Vec<u8>,
+    /// ISViewer 64 KiB window at 0x13FF_0000.
+    pub isv: Vec<u8>,
+    pub debug: Vec<u8>,
+}
+
+/// What the RSP sees of the rest of the machine.
+pub struct Host<'a> {
+    pub rdram: &'a mut [u8],
+    pub rdp: &'a mut Rdp,
+    pub mi: &'a mut Mi,
+}
+
+impl RspHost for Host<'_> {
+    #[inline]
+    fn rdram(&mut self) -> &mut [u8] {
+        self.rdram
+    }
+    fn dpc_read(&mut self, reg: usize) -> u32 {
+        self.rdp.read_reg(reg)
+    }
+    fn dpc_write(&mut self, reg: usize, value: u32) {
+        self.rdp.write_reg(reg, value);
+        self.mi.dirty = true;
+    }
+    fn set_sp_interrupt(&mut self, asserted: bool) {
+        if asserted {
+            self.mi.raise(MI_INTR_SP);
+        } else {
+            self.mi.lower(MI_INTR_SP);
+        }
+    }
+}
+
+#[inline]
+pub fn open_bus(a: u32) -> u32 {
+    ((a & 0xFFFF) << 16) | (a.wrapping_add(2) & 0xFFFF)
+}
+
+#[inline]
+fn be32(b: &[u8], i: usize) -> u32 {
+    u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])
+}
+
+#[inline]
+fn put32(b: &mut [u8], i: usize, v: u32) {
+    b[i..i + 4].copy_from_slice(&v.to_be_bytes());
+}
+
+/// Regions that behave like plain memory (sub-word accesses are real byte
+/// accesses, 64-bit accesses cover both words) as opposed to 32-bit registers.
+fn mem_like(a: u32) -> bool {
+    matches!(a, 0x0400_0000..=0x0403_FFFF | 0x0800_0000..=0x0FFF_FFFF | 0x13FF_0020..=0x13FF_FFFF | 0x1FC0_07C0..=0x1FC0_07FF)
+}
+
+impl System {
+    pub fn new(cart: Cartridge) -> Self {
+        let mut s = Self {
+            now: 0,
+            next_event: NEVER,
+            ev: [NEVER; 4],
+            rdram: vec![0; RDRAM_SIZE],
+            rsp: Rsp::new(),
+            rdp: Rdp::new(),
+            mi: Mi::new(),
+            vi: Vi::new(),
+            ai: Ai::new(),
+            pi: Pi::new(),
+            si: Si::new(),
+            ri: [0; 8],
+            rdram_regs: [0; 16],
+            dps: [0; 4],
+            sp_ibist: 0,
+            cart,
+            sram: vec![0; 0x8000],
+            isv: vec![0; 0x1_0000],
+            debug: Vec::new(),
+        };
+        s.ev[EV_VI] = s.vi.first_event();
+        s.reschedule();
+        s
+    }
+
+    #[inline]
+    pub fn reschedule(&mut self) {
+        let e = &self.ev;
+        self.next_event = e[0].min(e[1]).min(e[2]).min(e[3]);
+    }
+
+    /// Handle every event due at `self.now`.
+    pub fn service_events(&mut self) {
+        let now = self.now;
+        while self.ev[EV_VI] <= now {
+            self.vi_event();
+        }
+        if self.ev[EV_AI] <= now {
+            self.ai_event();
+        }
+        if self.ev[EV_PI] <= now {
+            self.pi_event();
+        }
+        if self.ev[EV_SI] <= now {
+            self.si_event();
+        }
+    }
+
+    /// Run the RDP if commands are pending; raise the DP interrupt on SYNC_FULL.
+    pub fn run_rdp(&mut self) {
+        if self.rdp.pending() && self.rdp.run(&mut self.rdram, &self.rsp.mem()[..0x1000]) {
+            self.mi.raise(MI_INTR_DP);
+        }
+    }
+
+    /// One RSP clock.
+    #[inline]
+    pub fn rsp_cycle(&mut self) {
+        let mut host = Host { rdram: &mut self.rdram, rdp: &mut self.rdp, mi: &mut self.mi };
+        self.rsp.cycle(&mut host);
+    }
+
+    /// Advance time to `t` and process due events (used by tests).
+    #[cfg(test)]
+    pub fn service_at(&mut self, t: u64) {
+        self.now = t;
+        self.service_events();
+        self.reschedule();
+    }
+
+    fn sp_read(&mut self, reg: usize) -> u32 {
+        self.mi.dirty = true;
+        let mut host = Host { rdram: &mut self.rdram, rdp: &mut self.rdp, mi: &mut self.mi };
+        self.rsp.read_reg(reg, &mut host)
+    }
+
+    fn sp_write(&mut self, reg: usize, v: u32) {
+        self.mi.dirty = true;
+        let mut host = Host { rdram: &mut self.rdram, rdp: &mut self.rdp, mi: &mut self.mi };
+        self.rsp.write_reg(reg, v, &mut host);
+    }
+
+    fn read_slow(&mut self, a: u32) -> u32 {
+        match a >> 20 {
+            0x3F => self.rdram_regs[((a >> 2) & 0xF) as usize],
+            0x40 => match (a >> 16) & 0xF {
+                0..=3 => be32(&self.rsp.mem()[..], (a & 0x1FFF) as usize),
+                4 => {
+                    if a & 0xFFFF < 0x20 {
+                        self.sp_read(((a >> 2) & 7) as usize)
+                    } else {
+                        0
+                    }
+                }
+                8 => match a & 0xFFFF {
+                    0 => self.rsp.read_pc(),
+                    4 => self.sp_ibist,
+                    _ => 0,
+                },
+                _ => open_bus(a),
+            },
+            0x41 => {
+                if a & 0xFFFFF < 0x20 {
+                    self.rdp.read_reg(((a >> 2) & 7) as usize)
+                } else {
+                    0
+                }
+            }
+            0x42 => self.dps[((a >> 2) & 3) as usize],
+            0x43 => self.mi_read(a),
+            0x44 => self.vi_read(a),
+            0x45 => self.ai_read(a),
+            0x46 => self.pi_read(a),
+            0x47 => self.ri[((a >> 2) & 7) as usize],
+            0x48 => self.si_read(a),
+            0x80..=0xFF => be32(&self.sram, (a & 0x7FFC) as usize),
+            0x100..=0x1FB => self.cart_read32(a),
+            0x1FC => {
+                let o = a & 0xF_FFFF;
+                if (0x7C0..0x800).contains(&o) {
+                    be32(&self.si.pif_ram, (o - 0x7C0) as usize)
+                } else {
+                    0
+                }
+            }
+            _ => open_bus(a),
+        }
+    }
+
+    fn cart_read32(&mut self, a: u32) -> u32 {
+        if (ISV_BASE..ISV_BASE + 0x1_0000).contains(&a) {
+            return be32(&self.isv, (a & 0xFFFC) as usize);
+        }
+        if self.pi.latched {
+            self.pi.latched = false;
+            return self.pi.latch;
+        }
+        let off = (a - 0x1000_0000) as usize;
+        if off + 4 <= self.cart.rom.len() {
+            be32(&self.cart.rom, off)
+        } else {
+            open_bus(a)
+        }
+    }
+
+    fn write_slow(&mut self, a: u32, v: u32) {
+        match a >> 20 {
+            0x3F => self.rdram_regs[((a >> 2) & 0xF) as usize] = v,
+            0x40 => match (a >> 16) & 0xF {
+                0..=3 => {
+                    let o = (a & 0x1FFF) as usize;
+                    put32(&mut self.rsp.mem_mut()[..], o, v);
+                }
+                4 => {
+                    if a & 0xFFFF < 0x20 {
+                        self.sp_write(((a >> 2) & 7) as usize, v);
+                    }
+                }
+                8 => match a & 0xFFFF {
+                    0 => self.rsp.write_pc(v),
+                    4 => self.sp_ibist = v,
+                    _ => {}
+                },
+                _ => {}
+            },
+            0x41 => {
+                if a & 0xFFFFF < 0x20 {
+                    self.rdp.write_reg(((a >> 2) & 7) as usize, v);
+                    self.mi.dirty = true;
+                }
+            }
+            0x42 => self.dps[((a >> 2) & 3) as usize] = v,
+            0x43 => self.mi_write(a, v),
+            0x44 => self.vi_write(a, v),
+            0x45 => self.ai_write(a, v),
+            0x46 => self.pi_write(a, v),
+            0x47 => self.ri[((a >> 2) & 7) as usize] = v,
+            0x48 => self.si_write(a, v),
+            0x80..=0xFF => put32(&mut self.sram, (a & 0x7FFC) as usize, v),
+            0x100..=0x1FB => self.cart_write32(a, v),
+            0x1FC => {
+                let o = a & 0xF_FFFF;
+                if (0x7C0..0x800).contains(&o) {
+                    put32(&mut self.si.pif_ram, (o - 0x7C0) as usize, v);
+                    if o >= 0x7FC {
+                        self.si.pif_control(false);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn cart_write32(&mut self, a: u32, v: u32) {
+        if (ISV_BASE..ISV_BASE + 0x1_0000).contains(&a) {
+            let o = (a & 0xFFFC) as usize;
+            if o == 0x14 {
+                let n = (v as usize).min(0x1_0000 - 0x20);
+                self.debug.extend_from_slice(&self.isv[0x20..0x20 + n]);
+                put32(&mut self.isv, o, 0);
+            } else {
+                put32(&mut self.isv, o, v);
+            }
+            return;
+        }
+        // PI write quirk: the written value is returned by the next ROM read.
+        self.pi.latch = v;
+        self.pi.latched = true;
+    }
+}
+
+impl Bus for System {
+    #[inline]
+    fn read_u8(&mut self, a: u32) -> u8 {
+        if (a as usize) < RDRAM_SIZE {
+            return self.rdram[a as usize];
+        }
+        (self.read_slow(a & !3) >> (24 - 8 * (a & 3))) as u8
+    }
+
+    #[inline]
+    fn read_u16(&mut self, a: u32) -> u16 {
+        if (a as usize) < RDRAM_SIZE {
+            let i = a as usize;
+            return u16::from_be_bytes([self.rdram[i], self.rdram[i + 1]]);
+        }
+        (self.read_slow(a & !3) >> (16 - 8 * (a & 2))) as u16
+    }
+
+    #[inline]
+    fn read_u32(&mut self, a: u32) -> u32 {
+        if (a as usize) < RDRAM_SIZE {
+            return be32(&self.rdram, a as usize);
+        }
+        self.read_slow(a & !3)
+    }
+
+    #[inline]
+    fn read_u64(&mut self, a: u32) -> u64 {
+        if (a as usize) < RDRAM_SIZE {
+            let i = a as usize;
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&self.rdram[i..i + 8]);
+            return u64::from_be_bytes(b);
+        }
+        let a = a & !3;
+        ((self.read_slow(a) as u64) << 32) | self.read_slow(a.wrapping_add(4)) as u64
+    }
+
+    #[inline]
+    fn write_u8(&mut self, a: u32, v: u8) {
+        if (a as usize) < RDRAM_SIZE {
+            self.rdram[a as usize] = v;
+            return;
+        }
+        let (al, sh) = (a & !3, 24 - 8 * (a & 3));
+        if mem_like(a) {
+            let w = (self.read_slow(al) & !(0xFF << sh)) | (v as u32) << sh;
+            self.write_slow(al, w);
+        } else {
+            self.write_slow(al, (v as u32) << sh);
+        }
+    }
+
+    #[inline]
+    fn write_u16(&mut self, a: u32, v: u16) {
+        if (a as usize) < RDRAM_SIZE {
+            let i = a as usize;
+            self.rdram[i..i + 2].copy_from_slice(&v.to_be_bytes());
+            return;
+        }
+        let (al, sh) = (a & !3, 16 - 8 * (a & 2));
+        if mem_like(a) {
+            let w = (self.read_slow(al) & !(0xFFFF << sh)) | (v as u32) << sh;
+            self.write_slow(al, w);
+        } else {
+            self.write_slow(al, (v as u32) << sh);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, a: u32, v: u32) {
+        if (a as usize) < RDRAM_SIZE {
+            put32(&mut self.rdram, a as usize, v);
+            return;
+        }
+        self.write_slow(a & !3, v);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, a: u32, v: u64) {
+        if (a as usize) < RDRAM_SIZE {
+            let i = a as usize;
+            self.rdram[i..i + 8].copy_from_slice(&v.to_be_bytes());
+            return;
+        }
+        let a = a & !3;
+        self.write_slow(a, (v >> 32) as u32);
+        if mem_like(a) {
+            self.write_slow(a.wrapping_add(4), v as u32);
+        }
+    }
+}

@@ -1,0 +1,355 @@
+use super::*;
+use crate::sys::open_bus;
+use crate::cart::Cartridge;
+use n64_common::*;
+
+fn test_rom(len: usize) -> Vec<u8> {
+    let mut r: Vec<u8> = (0..len).map(|i| (i as u32).wrapping_mul(31).wrapping_add(7) as u8).collect();
+    r[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+    r
+}
+
+fn sys() -> System {
+    System::new(Cartridge::new(test_rom(0x2000)).unwrap())
+}
+
+#[test]
+fn rom_byte_orders_normalise() {
+    let z = test_rom(0x1100);
+    let mut v = z.clone();
+    v.chunks_exact_mut(2).for_each(|c| c.swap(0, 1));
+    let mut n = z.clone();
+    n.chunks_exact_mut(4).for_each(|c| c.reverse());
+    assert_eq!(&v[..4], &[0x37, 0x80, 0x40, 0x12]);
+    assert_eq!(&n[..4], &[0x40, 0x12, 0x37, 0x80]);
+    assert_eq!(Cartridge::new(v).unwrap().rom, z);
+    assert_eq!(Cartridge::new(n).unwrap().rom, z);
+    assert_eq!(Cartridge::new(z.clone()).unwrap().rom, z);
+    assert_eq!(Cartridge::new(z).unwrap().cic, Cic::C6102);
+    assert!(Cartridge::new(vec![0; 16]).is_err());
+}
+
+#[test]
+fn bus_rdram_and_mirrors() {
+    let mut s = sys();
+    s.write_u32(0x100, 0x1122_3344);
+    assert_eq!(s.read_u8(0x101), 0x22);
+    assert_eq!(s.read_u16(0x102), 0x3344);
+    s.write_u64(0x200, 0x0102_0304_0506_0708);
+    assert_eq!(s.read_u32(0x204), 0x0506_0708);
+    assert_eq!(s.read_u64(0x200), 0x0102_0304_0506_0708);
+    // SP DMEM, mirrored every 0x2000 through 0x0403_FFFF.
+    s.write_u32(0x0400_0010, 0xCAFE_BABE);
+    assert_eq!(s.read_u32(0x0400_0010), 0xCAFE_BABE);
+    assert_eq!(s.read_u32(0x0400_2010), 0xCAFE_BABE);
+    assert_eq!(s.read_u32(0x0403_E010), 0xCAFE_BABE);
+    s.write_u8(0x0400_0013, 0x55);
+    assert_eq!(s.read_u32(0x0400_0010), 0xCAFE_BA55);
+    // IMEM
+    s.write_u16(0x0400_1000, 0xBEEF);
+    assert_eq!(s.rsp.mem()[0x1000], 0xBE);
+    // MI version, open bus, ROM, PIF
+    assert_eq!(s.read_u32(0x0430_0004), 0x0202_0102);
+    assert_eq!(s.read_u32(0x0490_0004), open_bus(0x0490_0004));
+    assert_eq!(s.read_u32(0x1000_0000), 0x8037_1240);
+    assert_eq!(s.read_u32(0x1000_2000), open_bus(0x1000_2000)); // beyond the image
+    assert_eq!(s.read_u32(0x1FC0_0000), 0);
+    s.write_u32(0x1FC0_07C0, 0x1234_5678);
+    assert_eq!(s.read_u8(0x1FC0_07C1), 0x34);
+    assert_eq!(s.si.pif_ram[0], 0x12);
+}
+
+#[test]
+fn mmio_subword_and_64bit_writes() {
+    let mut s = sys();
+    // Byte write lands in its lane of the 32-bit register: low byte = set SP mask.
+    s.write_u8(0x0430_000F, 0x02);
+    assert_eq!(s.read_u32(0x0430_000C), 1);
+    // Halfword in the upper lane (bit 17 = set SI mask... bits 16..31 -> shifted 16).
+    s.write_u16(0x0430_000C, 0x0000);
+    assert_eq!(s.mi.mask, 1);
+    // 64-bit write uses only the upper word.
+    s.write_u64(0x0430_000C, (0x0000_0008u64 << 32) | 0x0000_0002); // set SI via upper word? 0x8 = set SI
+    assert_eq!(s.mi.mask, 1 | 2);
+}
+
+#[test]
+fn mi_mask_and_interrupts() {
+    let mut s = sys();
+    s.write_u32(0x0430_000C, 0xAAA); // set all six
+    assert_eq!(s.mi.mask, 0x3F);
+    s.write_u32(0x0430_000C, 0x004); // clear SI (bit 1 of mask)
+    assert_eq!(s.mi.mask, 0x3F & !2);
+    s.mi.raise(MI_INTR_DP | MI_INTR_VI);
+    assert_eq!(s.read_u32(0x0430_0008), MI_INTR_DP | MI_INTR_VI);
+    s.write_u32(0x0430_0000, 1 << 11); // clear DP
+    assert_eq!(s.mi.intr, MI_INTR_VI);
+    s.write_u32(0x0430_0000, 0x40 | (1 << 8)); // init length 0x40 + init mode
+    assert_eq!(s.read_u32(0x0430_0000), 0x40 | 0x80);
+}
+
+#[test]
+fn pi_dma_and_interrupt_timing() {
+    let mut s = sys();
+    s.service_at(1000);
+    s.write_u32(0x0460_0000, 0x1000); // DRAM
+    s.write_u32(0x0460_0004, 0x1000_0100); // CART
+    s.write_u32(0x0460_000C, 0x3F); // WR_LEN: cart -> RDRAM, 64 bytes
+    let rom = s.cart.rom.clone();
+    assert_eq!(&s.rdram[0x1000..0x1040], &rom[0x100..0x140]);
+    assert_eq!(s.read_u32(0x0460_0010) & 1, 1, "busy");
+    assert_eq!(s.mi.intr & MI_INTR_PI, 0);
+    let due = s.ev[crate::sys::EV_PI];
+    assert!(due > 1000 + 64, "completion delayed (got {due})");
+    s.service_at(due - 1);
+    assert_eq!(s.mi.intr & MI_INTR_PI, 0);
+    s.service_at(due);
+    assert_ne!(s.mi.intr & MI_INTR_PI, 0);
+    assert_eq!(s.read_u32(0x0460_0010), 8, "interrupt flag, not busy");
+    assert_eq!(s.read_u32(0x0460_0000), 0x1040);
+    assert_eq!(s.read_u32(0x0460_0004), 0x1000_0140);
+    s.write_u32(0x0460_0010, 2); // clear interrupt
+    assert_eq!(s.mi.intr & MI_INTR_PI, 0);
+}
+
+fn joy_block(s: &mut System, block: &[u8]) -> [u8; 64] {
+    let mut b = [0u8; 64];
+    b[..block.len()].copy_from_slice(block);
+    b[63] = 1;
+    s.rdram[0x2000..0x2040].copy_from_slice(&b);
+    s.write_u32(0x0480_0000, 0x2000);
+    s.write_u32(0x0480_0010, 0); // PIF_ADDR_WR64B
+    s.write_u32(0x0480_0000, 0x3000);
+    s.write_u32(0x0480_0004, 0); // PIF_ADDR_RD64B
+    let mut out = [0u8; 64];
+    out.copy_from_slice(&s.rdram[0x3000..0x3040]);
+    out
+}
+
+#[test]
+fn si_joybus_controller() {
+    let mut s = sys();
+    s.si.ports[0] = crate::si::Port { connected: true, buttons: buttons::A | buttons::C_LEFT, x: -5, y: 20 };
+    // status, then read buttons on port 0; port 1 absent
+    let r = joy_block(
+        &mut s,
+        &[
+            0xFF, 0x01, 0x03, 0x00, 0xFF, 0xFF, 0xFF, // info on channel 0
+            0xFF, 0x01, 0x04, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, // buttons on channel 1 (absent)
+            0xFE,
+        ],
+    );
+    assert_eq!(&r[4..7], &[0x05, 0x00, 0x02]);
+    assert_ne!(r[9] & 0x80, 0, "absent controller flags error");
+    let r = joy_block(&mut s, &[0xFF, 0x01, 0x04, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]);
+    assert_eq!(&r[4..8], &[0x80, 0x02, (-5i8) as u8, 20]);
+    assert_eq!(r[63] & 1, 0);
+    // SI interrupt after a delay
+    let due = s.ev[crate::sys::EV_SI];
+    assert_eq!(s.read_u32(0x0480_0018) & 1, 1);
+    s.service_at(due);
+    assert_ne!(s.mi.intr & MI_INTR_SI, 0);
+    assert_ne!(s.read_u32(0x0480_0018) & (1 << 12), 0);
+    s.write_u32(0x0480_0018, 0);
+    assert_eq!(s.mi.intr & MI_INTR_SI, 0);
+}
+
+#[test]
+fn si_eeprom_roundtrip() {
+    let mut s = sys();
+    // skip 4 controller channels, then EEPROM write (tx 10, rx 1)
+    let mut blk = vec![0u8, 0, 0, 0, 10, 1, 0x05, 3, 1, 2, 3, 4, 5, 6, 7, 8, 0xFF, 0xFE];
+    joy_block(&mut s, &blk);
+    assert_eq!(&s.si.eeprom[24..32], &[1, 2, 3, 4, 5, 6, 7, 8]);
+    blk = vec![0, 0, 0, 0, 2, 8, 0x04, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFE];
+    let r = joy_block(&mut s, &blk);
+    assert_eq!(&r[8..16], &[1, 2, 3, 4, 5, 6, 7, 8]);
+    let r = joy_block(&mut s, &[0, 0, 0, 0, 1, 3, 0x00, 0, 0, 0, 0xFE]);
+    assert_eq!(&r[7..10], &[0x00, 0x80, 0x00]);
+}
+
+#[test]
+fn pif_control_byte() {
+    let mut s = sys();
+    s.write_u32(0x1FC0_07FC, 0x20);
+    assert_eq!(s.si.pif_ram[63], 0x80);
+    s.write_u32(0x1FC0_07C0, 0xFFFF_FFFF);
+    s.write_u32(0x1FC0_07FC, 0x40);
+    assert_eq!(s.si.pif_ram[0], 0);
+}
+
+#[test]
+fn vi_line_timing_and_interrupt() {
+    let mut s = sys();
+    s.write_u32(0x0440_000C, 2); // V_INTR = 2
+    let line = s.ev[crate::sys::EV_VI];
+    // 3094 VI clocks per line at 48.68 MHz in CPU cycles
+    assert!((5950..5970).contains(&line), "line = {line}");
+    assert_eq!(s.read_u32(0x0440_0010), 0);
+    s.service_at(line - 1);
+    assert_eq!(s.read_u32(0x0440_0010), 0);
+    s.service_at(line);
+    assert_eq!(s.read_u32(0x0440_0010), 2);
+    assert_ne!(s.mi.intr & MI_INTR_VI, 0);
+    s.write_u32(0x0440_0010, 0); // clears the interrupt
+    assert_eq!(s.mi.intr & MI_INTR_VI, 0);
+    // a whole default field is ~1/60 s
+    s.vi.frame_done = false;
+    s.service_at(1_562_500 + 20_000);
+    assert!(s.vi.frame_done);
+}
+
+#[test]
+fn vi_configured_line_length_and_field_bit() {
+    let mut s = sys();
+    s.write_u32(0x0440_0000, 0x40 | 3); // serrate + 32bpp
+    s.write_u32(0x0440_0018, 0x20D);
+    s.write_u32(0x0440_001C, 0x0C15);
+    let mut fields = 0;
+    let mut t = 0u64;
+    while fields < 2 {
+        t = s.ev[crate::sys::EV_VI];
+        s.service_at(t);
+        if s.vi.half == 0 {
+            fields += 1;
+        }
+    }
+    assert_eq!(s.vi.field, 0);
+    assert_eq!(s.read_u32(0x0440_0010), 0);
+    // two fields of 525 half-lines at 3094 clocks per line
+    let expect = 2.0 * 525.0 / 2.0 * 3094.0 * 93_750_000.0 / 48_681_812.0;
+    assert!((t as f64 - expect).abs() < 6000.0, "t={t} expect={expect}");
+}
+
+#[test]
+fn vi_frame_conversion() {
+    let mut s = sys();
+    s.write_u32(0x0440_0000, 2); // 16-bit
+    s.write_u32(0x0440_0004, 0);
+    s.write_u32(0x0440_0008, 320);
+    s.write_u32(0x0440_0024, 0x006C_02EC);
+    s.write_u32(0x0440_0028, 0x0025_01FF);
+    s.write_u32(0x0440_0030, 0x200);
+    s.write_u32(0x0440_0034, 0x400);
+    s.rdram[0] = 0xF8;
+    s.rdram[1] = 0x01; // pure red, 5551
+    s.service_at(4_000_000);
+    assert_eq!((s.vi.width, s.vi.height), (320, 240));
+    assert_eq!(&s.vi.frame[..4], &[255, 0, 0, 255]);
+    assert_eq!(s.vi.frame.len(), 320 * 240 * 4);
+    s.write_u32(0x0440_0000, 0); // blank
+    s.service_at(8_000_000);
+    assert_eq!(&s.vi.frame[..4], &[0, 0, 0, 255]);
+}
+
+#[test]
+fn ai_fifo_and_audio() {
+    let mut s = sys();
+    s.service_at(100);
+    for i in 0..16usize {
+        s.rdram[0x4000 + i * 2..0x4002 + i * 2].copy_from_slice(&((i as i16) * 100).to_be_bytes());
+    }
+    s.write_u32(0x0450_0010, 1000); // DACRATE -> VI/1001 Hz
+    assert_eq!(s.ai.sample_rate(), (48_681_812u64 / 1001) as u32);
+    s.write_u32(0x0450_0000, 0x4000);
+    s.write_u32(0x0450_0004, 32); // 8 stereo frames
+    assert_eq!(s.ai.out.len(), 0, "nothing plays until DMA enabled");
+    s.write_u32(0x0450_0008, 1);
+    assert_eq!(s.read_u32(0x0450_000C) >> 30 & 1, 1);
+    assert_eq!(s.read_u32(0x0450_000C) >> 31, 0);
+    s.write_u32(0x0450_0000, 0x4000);
+    s.write_u32(0x0450_0004, 32);
+    assert_eq!(s.read_u32(0x0450_000C) >> 31, 1, "full");
+    s.write_u32(0x0450_0000, 0x4000);
+    s.write_u32(0x0450_0004, 32); // dropped: FIFO full
+    assert_eq!(s.ai.out.len(), 16);
+    assert_eq!(&s.ai.out[..4], &[0, 100, 200, 300]);
+    let dur = (32 / 4) * 1001 * 93_750_000u64 / 48_681_812;
+    assert_eq!(s.ev[crate::sys::EV_AI], 100 + dur);
+    let rem = s.read_u32(0x0450_0004);
+    assert_eq!(rem, 32);
+    s.service_at(100 + dur);
+    assert_ne!(s.mi.intr & MI_INTR_AI, 0);
+    assert_eq!(s.read_u32(0x0450_000C) >> 31, 0, "second buffer started");
+    assert_eq!(s.ai.out.len(), 32);
+    s.service_at(100 + 2 * dur);
+    assert_eq!(s.read_u32(0x0450_000C) >> 30 & 1, 0, "idle");
+    s.write_u32(0x0450_000C, 0);
+    assert_eq!(s.mi.intr & MI_INTR_AI, 0);
+}
+
+#[test]
+fn isviewer_debug_output() {
+    let mut s = sys();
+    s.write_u32(0x13FF_0000, 0x4953_3634);
+    assert_eq!(s.read_u32(0x13FF_0000), 0x4953_3634);
+    s.write_u32(0x13FF_0020, 0x4865_6C6C);
+    s.write_u8(0x13FF_0024, b'o');
+    s.write_u32(0x13FF_0014, 5);
+    assert_eq!(s.debug, b"Hello");
+    assert_eq!(s.read_u32(0x13FF_0014), 0);
+}
+
+#[test]
+fn cart_write_latch_and_sram() {
+    let mut s = sys();
+    s.write_u32(0x1000_0100, 0xA5A5_5A5A);
+    assert_eq!(s.read_u32(0x1000_0000), 0xA5A5_5A5A);
+    assert_eq!(s.read_u32(0x1000_0000), 0x8037_1240);
+    s.write_u32(0x0800_0004, 0x0102_0304);
+    s.write_u8(0x0800_0005, 0xFF);
+    assert_eq!(s.read_u32(0x0800_0004), 0x01FF_0304);
+}
+
+#[test]
+fn n64_new_boots_hle_state() {
+    let n = N64::new(test_rom(0x2000)).unwrap();
+    assert_eq!(n.sys.rsp.mem()[..4], [0x80, 0x37, 0x12, 0x40]);
+    assert_eq!(n.sys.si.pif_ram[0x24..0x28], [0, 0, 0x3F, 0x3F]);
+    assert_eq!(n.sys.pi.dom[0], 0x40);
+    assert_eq!(n.sys.pi.dom[1], 0x12);
+    assert_eq!(n.sys.pi.dom[3], 3);
+    assert_eq!(n.frame_width(), 320);
+    assert!(N64::new(vec![0; 10]).is_err());
+}
+
+#[test]
+fn run_frame_completes_a_field() {
+    let mut n = N64::new(test_rom(0x2000)).unwrap();
+    n.run_frame();
+    let c = n.total_cycles();
+    assert!((1_500_000..1_650_000).contains(&c), "field took {c} cycles");
+    assert_eq!(n.frame_rgba().len() as u32, n.frame_width() * n.frame_height() * 4);
+    n.run_cycles(1000);
+    assert_eq!(n.total_cycles(), c + 1000);
+}
+
+/// Needs the real CPU core: hand-assembled program at ROM 0x40 (runs at
+/// 0xA400_0040 out of DMEM) that stores a word to RDRAM and prints via ISViewer.
+#[test]
+#[ignore = "requires the real VR4300 core (n64-cpu is a stub)"]
+fn smoke_synthetic_rom() {
+    let mut rom = test_rom(0x1000);
+    let prog: [u32; 13] = [
+        0x3C08_A000, // lui   t0, 0xA000
+        0x3508_1000, // ori   t0, t0, 0x1000
+        0x3C09_DEAD, // lui   t1, 0xDEAD
+        0x3529_BEEF, // ori   t1, t1, 0xBEEF
+        0xAD09_0000, // sw    t1, 0(t0)
+        0x3C0A_B3FF, // lui   t2, 0xB3FF
+        0x3C0B_4849, // lui   t3, 0x4849
+        0xAD4B_0020, // sw    t3, 0x20(t2)
+        0x340C_0002, // ori   t4, zero, 2
+        0xAD4C_0014, // sw    t4, 0x14(t2)
+        0x1000_FFFF, // b     .
+        0x0000_0000, // nop
+        0x0000_0000,
+    ];
+    for (i, w) in prog.iter().enumerate() {
+        rom[0x40 + i * 4..0x44 + i * 4].copy_from_slice(&w.to_be_bytes());
+    }
+    let mut n = N64::new(rom).unwrap();
+    n.run_cycles(10_000);
+    assert_eq!(&n.rdram()[0x1000..0x1004], &[0xDE, 0xAD, 0xBE, 0xEF]);
+    assert_eq!(n.take_debug_output(), b"HI");
+}

@@ -1,0 +1,10 @@
+[package]
+name = "n64-wasm"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+n64-core = { path = "../n64-core" }

@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>N64 Emulator</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <h1>N64 Emulator</h1>
+    <div class="controls">
+      <label class="button primary" for="file">ROM ausw&auml;hlen&hellip;</label>
+      <input id="file" type="file" accept=".z64,.n64,.v64" hidden>
+      <button id="pause" type="button">Pause</button>
+      <button id="reset" type="button">Zur&uuml;cksetzen</button>
+      <span id="rom-name" class="rom-name"></span>
+    </div>
+  </header>
+
+  <main>
+    <div class="screen-wrap">
+      <canvas id="screen" width="320" height="240" aria-label="N64-Bildschirm"></canvas>
+    </div>
+
+    <p id="msg" class="msg" role="status" aria-live="polite">Lade Emulator&hellip;</p>
+
+    <dl class="stats">
+      <div><dt>FPS</dt><dd id="stat-fps">&ndash;</dd></div>
+      <div><dt>Geschwindigkeit</dt><dd id="stat-speed">&ndash;</dd></div>
+      <div><dt>Aufl&ouml;sung</dt><dd id="stat-res">&ndash;</dd></div>
+    </dl>
+
+    <details class="debug" open>
+      <summary>Debug-Ausgabe (ISViewer)</summary>
+      <div class="debug-tools">
+        <button id="debug-clear" type="button">Leeren</button>
+      </div>
+      <pre id="debug" aria-label="Debug-Ausgabe"></pre>
+    </details>
+
+    <section class="legend">
+      <h2>Tastenbelegung</h2>
+      <table>
+        <tbody>
+          <tr><th>Pfeiltasten</th><td>Analog-Stick</td></tr>
+          <tr><th>X / C / Z</th><td>A / B / Z</td></tr>
+          <tr><th>Enter</th><td>Start</td></tr>
+          <tr><th>A / S</th><td>L / R</td></tr>
+          <tr><th>I / J / K / L</th><td>C-Tasten oben / links / unten / rechts</td></tr>
+          <tr><th>T / F / G / H</th><td>D-Pad oben / links / unten / rechts</td></tr>
+        </tbody>
+      </table>
+      <p class="hint">Gamepad (Standard-Belegung) wird automatisch erkannt. ROM per Drag &amp; Drop auf die Seite ziehen: Formate .z64, .n64, .v64.</p>
+    </section>
+  </main>
+
+  <div id="drop-overlay" class="drop-overlay" hidden>ROM hier ablegen</div>
+
+  <script type="module" src="main.js"></script>
+</body>
+</html>

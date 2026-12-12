@@ -1,0 +1,4 @@
+[package]
+name = "n64-common"
+version.workspace = true
+edition.workspace = true

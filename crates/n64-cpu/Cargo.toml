@@ -1,0 +1,7 @@
+[package]
+name = "n64-cpu"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+n64-common = { path = "../n64-common" }

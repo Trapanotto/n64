@@ -1,0 +1,225 @@
+//! Serial Interface and PIF: joybus command processing, EEPROM, PIF RAM.
+
+use crate::sys::{System, EV_SI, NEVER};
+use n64_common::*;
+
+/// Delay (CPU cycles) between starting a 64-byte SI DMA and its completion
+/// interrupt. Approximation of the PIF round trip.
+const SI_DMA_CYCLES: u64 = 6000;
+
+#[derive(Clone, Copy, Default)]
+pub struct Port {
+    pub connected: bool,
+    pub buttons: u16,
+    pub x: i8,
+    pub y: i8,
+}
+
+pub struct Si {
+    pub dram_addr: u32,
+    pub busy: bool,
+    pub pif_ram: [u8; 64],
+    pub ports: [Port; 4],
+    /// 4 Kbit EEPROM (512 bytes), in memory only.
+    pub eeprom: Vec<u8>,
+}
+
+impl Si {
+    pub fn new() -> Self {
+        let mut ports = [Port::default(); 4];
+        ports[0].connected = true;
+        Self { dram_addr: 0, busy: false, pif_ram: [0; 64], ports, eeprom: vec![0; 512] }
+    }
+
+    /// PIF control byte handling (byte 63 of PIF RAM). `joybus` selects whether
+    /// bit 0 (run joybus commands) is honoured, which only happens for SI DMA.
+    pub fn pif_control(&mut self, joybus: bool) {
+        let c = self.pif_ram[63];
+        if joybus && c & 0x01 != 0 {
+            self.joybus();
+            self.pif_ram[63] &= !0x01;
+        }
+        if c & 0x08 != 0 {
+            // Terminate boot: nothing to do under HLE.
+            self.pif_ram[63] &= !0x08;
+        }
+        if c & 0x10 != 0 {
+            // ROM lockout: nothing to do under HLE.
+            self.pif_ram[63] &= !0x10;
+        }
+        if c & 0x20 != 0 {
+            self.pif_ram[63] = (self.pif_ram[63] & !0x20) | 0x80;
+        }
+        if c & 0x40 != 0 {
+            self.pif_ram = [0; 64];
+        }
+    }
+
+    fn joybus(&mut self) {
+        let mut i = 0usize;
+        let mut chan = 0usize;
+        while i < 63 {
+            let t = self.pif_ram[i];
+            match t {
+                0x00 => {
+                    chan += 1;
+                    i += 1;
+                    continue;
+                }
+                0xFE => break,
+                0xFD | 0xFF => {
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            if i + 1 >= 63 {
+                break;
+            }
+            let tx = (t & 0x3F) as usize;
+            let rx = (self.pif_ram[i + 1] & 0x3F) as usize;
+            let cmd = i + 2;
+            let resp = cmd + tx;
+            let end = resp + rx;
+            if tx == 0 || end > 63 {
+                break;
+            }
+            self.exec(chan, i, rx, cmd, resp);
+            chan += 1;
+            i = end;
+        }
+    }
+
+    fn exec(&mut self, chan: usize, hdr: usize, rx: usize, cmd: usize, resp: usize) {
+        let c = self.pif_ram[cmd];
+        let mut out = [0u8; 40];
+        let n;
+        match chan {
+            0..=3 => {
+                let p = self.ports[chan];
+                if !p.connected {
+                    self.pif_ram[hdr + 1] |= 0x80;
+                    return;
+                }
+                match c {
+                    0x00 | 0xFF => {
+                        out[..3].copy_from_slice(&[0x05, 0x00, 0x02]); // standard pad, no pak
+                        n = 3;
+                    }
+                    0x01 => {
+                        out[..4].copy_from_slice(&[(p.buttons >> 8) as u8, p.buttons as u8, p.x as u8, p.y as u8]);
+                        n = 4;
+                    }
+                    0x02 => n = 33, // pak read: no pak, zeros (CRC of zeros is 0)
+                    0x03 => {
+                        // pak write: reply with the inverted data CRC of an absent pak
+                        let e = (cmd + 3 + 32).min(resp);
+                        out[0] = crc8(&self.pif_ram[(cmd + 3).min(e)..e]) ^ 0xFF;
+                        n = 1;
+                    }
+                    _ => {
+                        self.pif_ram[hdr + 1] |= 0x40;
+                        return;
+                    }
+                }
+            }
+            4 => match c {
+                0x00 | 0xFF => {
+                    out[..3].copy_from_slice(&[0x00, 0x80, 0x00]); // 4 Kbit EEPROM
+                    n = 3;
+                }
+                0x04 => {
+                    let b = self.pif_ram[cmd + 1] as usize * 8;
+                    if b + 8 <= self.eeprom.len() {
+                        out[..8].copy_from_slice(&self.eeprom[b..b + 8]);
+                    }
+                    n = 8;
+                }
+                0x05 => {
+                    let b = self.pif_ram[cmd + 1] as usize * 8;
+                    if b + 8 <= self.eeprom.len() && cmd + 10 <= resp {
+                        let (s, e) = (cmd + 2, cmd + 10);
+                        self.eeprom[b..b + 8].copy_from_slice(&self.pif_ram[s..e]);
+                    }
+                    out[0] = 0;
+                    n = 1;
+                }
+                _ => {
+                    self.pif_ram[hdr + 1] |= 0x40;
+                    return;
+                }
+            },
+            _ => {
+                self.pif_ram[hdr + 1] |= 0x80;
+                return;
+            }
+        }
+        let n = n.min(rx);
+        self.pif_ram[resp..resp + n].copy_from_slice(&out[..n]);
+        for b in &mut self.pif_ram[resp + n..resp + rx] {
+            *b = 0;
+        }
+    }
+}
+
+impl Default for Si {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Joybus data CRC-8 (polynomial 0x85).
+pub fn crc8(data: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for i in 0..=data.len() {
+        for bit in (0..8).rev() {
+            let tap = if crc & 0x80 != 0 { 0x85 } else { 0 };
+            crc <<= 1;
+            if i < data.len() && (data[i] >> bit) & 1 != 0 {
+                crc |= 1;
+            }
+            crc ^= tap;
+        }
+    }
+    crc
+}
+
+impl System {
+    pub fn si_read(&mut self, a: u32) -> u32 {
+        match (a >> 2) & 7 {
+            0 => self.si.dram_addr,
+            6 => self.si.busy as u32 | (self.si.busy as u32) << 1 | ((self.mi.intr & MI_INTR_SI != 0) as u32) << 12,
+            _ => 0,
+        }
+    }
+
+    pub fn si_write(&mut self, a: u32, v: u32) {
+        self.mi.dirty = true;
+        match (a >> 2) & 7 {
+            0 => self.si.dram_addr = v & 0xFF_FFFF,
+            1 | 4 => {
+                let addr = (self.si.dram_addr & 0x7F_FFF8) as usize;
+                if addr + 64 <= self.rdram.len() {
+                    if (a >> 2) & 7 == 1 {
+                        // PIF RAM -> RDRAM
+                        self.rdram[addr..addr + 64].copy_from_slice(&self.si.pif_ram);
+                    } else {
+                        // RDRAM -> PIF RAM, then the PIF acts on it.
+                        self.si.pif_ram.copy_from_slice(&self.rdram[addr..addr + 64]);
+                        self.si.pif_control(true);
+                    }
+                }
+                self.si.busy = true;
+                self.ev[EV_SI] = self.now + SI_DMA_CYCLES;
+            }
+            6 => self.mi.lower(MI_INTR_SI),
+            _ => {}
+        }
+    }
+
+    pub fn si_event(&mut self) {
+        self.ev[EV_SI] = NEVER;
+        self.si.busy = false;
+        self.mi.raise(MI_INTR_SI);
+    }
+}

@@ -1,0 +1,325 @@
+//! Headless N64 runner: loads a ROM, runs a number of frames, relays ISViewer
+//! debug output, and can write PNG screenshots. Std only.
+
+use std::fs;
+use std::io::{self, Write};
+use std::process::ExitCode;
+use std::time::Instant;
+
+use n64_core::N64;
+
+/// NTSC N64 PClock frequency in Hz.
+const PCLOCK_HZ: f64 = 93_750_000.0;
+const DEFAULT_FRAMES: u64 = 600;
+
+struct Args {
+    rom: String,
+    frames: u64,
+    screenshot: Option<String>,
+    screenshot_every: Option<u64>,
+    until_text: Option<String>,
+    quiet: bool,
+}
+
+fn usage() -> &'static str {
+    "usage: n64-cli <rom> [--frames N] [--screenshot out.png] [--screenshot-every K] [--until-text STR] [--quiet]"
+}
+
+fn parse_args(argv: &[String]) -> Result<Args, String> {
+    let mut rom = None;
+    let mut args = Args {
+        rom: String::new(),
+        frames: DEFAULT_FRAMES,
+        screenshot: None,
+        screenshot_every: None,
+        until_text: None,
+        quiet: false,
+    };
+    let mut i = 0;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        let mut value = |name: &str| -> Result<String, String> {
+            i += 1;
+            argv.get(i).cloned().ok_or_else(|| format!("{name} requires a value"))
+        };
+        match a {
+            "--frames" => {
+                let v = value("--frames")?;
+                args.frames = v.parse().map_err(|_| format!("invalid --frames value: {v}"))?;
+            }
+            "--screenshot" => args.screenshot = Some(value("--screenshot")?),
+            "--screenshot-every" => {
+                let v = value("--screenshot-every")?;
+                let k: u64 = v.parse().map_err(|_| format!("invalid --screenshot-every value: {v}"))?;
+                if k == 0 {
+                    return Err("--screenshot-every must be >= 1".into());
+                }
+                args.screenshot_every = Some(k);
+            }
+            "--until-text" => args.until_text = Some(value("--until-text")?),
+            "--quiet" => args.quiet = true,
+            "-h" | "--help" => return Err(String::new()),
+            s if s.starts_with("--") => return Err(format!("unknown option: {s}")),
+            s => {
+                if rom.is_some() {
+                    return Err(format!("unexpected argument: {s}"));
+                }
+                rom = Some(s.to_string());
+            }
+        }
+        i += 1;
+    }
+    args.rom = rom.ok_or("missing ROM path")?;
+    Ok(args)
+}
+
+fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let args = match parse_args(&argv) {
+        Ok(a) => a,
+        Err(e) => {
+            if !e.is_empty() {
+                eprintln!("n64-cli: {e}");
+            }
+            eprintln!("{}", usage());
+            return ExitCode::from(2);
+        }
+    };
+
+    let rom = match fs::read(&args.rom) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("n64-cli: cannot read {}: {e}", args.rom);
+            return ExitCode::from(2);
+        }
+    };
+    let mut n64 = match N64::new(rom) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("n64-cli: cannot load ROM: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let start = Instant::now();
+    let mut accumulated: Vec<u8> = Vec::new();
+    let mut frames_run: u64 = 0;
+    let mut stdout = io::stdout();
+
+    for _ in 0..args.frames {
+        n64.run_frame();
+        frames_run += 1;
+
+        let out = n64.take_debug_output();
+        if !out.is_empty() {
+            if !args.quiet {
+                let _ = stdout.write_all(String::from_utf8_lossy(&out).as_bytes());
+                let _ = stdout.flush();
+            }
+            accumulated.extend_from_slice(&out);
+        }
+
+        if let Some(k) = args.screenshot_every {
+            if frames_run % k == 0 {
+                let path = numbered_path(args.screenshot.as_deref().unwrap_or("frame.png"), frames_run);
+                if let Err(e) = write_frame_png(&n64, &path) {
+                    eprintln!("n64-cli: {e}");
+                }
+            }
+        }
+
+        if let Some(needle) = &args.until_text {
+            if contains_bytes(&accumulated, needle.as_bytes()) {
+                break;
+            }
+        }
+    }
+
+    if let Some(path) = &args.screenshot {
+        if let Err(e) = write_frame_png(&n64, path) {
+            eprintln!("n64-cli: {e}");
+            return ExitCode::from(2);
+        }
+    }
+
+    let elapsed = start.elapsed().as_secs_f64();
+    let cycles = n64.cpu().cycles();
+    let speed_pct = if elapsed > 0.0 {
+        (cycles as f64 / elapsed) / PCLOCK_HZ * 100.0
+    } else {
+        0.0
+    };
+    eprintln!(
+        "n64-cli: frames={frames_run} cycles={cycles} wall={elapsed:.3}s speed={speed_pct:.2}% of 93.75 MHz"
+    );
+
+    let text = String::from_utf8_lossy(&accumulated);
+    if let Some(failed) = systemtest_failures(&text) {
+        if failed > 0 {
+            eprintln!("n64-cli: n64-systemtest reported {failed} failed test(s)");
+            return ExitCode::from(1);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// `out.png` + frame 123 -> `out_000123.png`.
+fn numbered_path(base: &str, frame: u64) -> String {
+    let stem = base.strip_suffix(".png").unwrap_or(base);
+    format!("{stem}_{frame:06}.png")
+}
+
+fn write_frame_png(n64: &N64, path: &str) -> Result<(), String> {
+    let png = encode_png(n64.frame_width(), n64.frame_height(), n64.frame_rgba());
+    fs::write(path, png).map_err(|e| format!("cannot write {path}: {e}"))
+}
+
+/// Parses n64-systemtest's final summary line, e.g. `Done! Tests: 262. Failed: 0`.
+/// Returns the failure count if such a line is present.
+fn systemtest_failures(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(idx) = line.find("Done! Tests:") {
+            let rest = &line[idx..];
+            if let Some(fidx) = rest.find("Failed:") {
+                let num: String = rest[fidx + "Failed:".len()..]
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(n) = num.parse() {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// PNG encoding (8-bit RGBA, stored deflate blocks)
+// ---------------------------------------------------------------------------
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65521;
+    let (mut a, mut b) = (1u32, 0u32);
+    for chunk in data.chunks(5552) {
+        for &x in chunk {
+            a += x as u32;
+            b += a;
+        }
+        a %= MOD;
+        b %= MOD;
+    }
+    (b << 16) | a
+}
+
+fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let crc = crc32(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+/// Wraps `raw` in a zlib stream made of stored (uncompressed) deflate blocks.
+fn zlib_stored(raw: &[u8]) -> Vec<u8> {
+    const MAX_BLOCK: usize = 65535;
+    let mut out = vec![0x78, 0x01]; // CMF/FLG: deflate, 32K window, no dict, check ok
+    let mut blocks = raw.chunks(MAX_BLOCK).peekable();
+    if blocks.peek().is_none() {
+        // Empty payload: one final empty stored block.
+        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
+    }
+    while let Some(block) = blocks.next() {
+        let last = blocks.peek().is_none();
+        out.push(if last { 0x01 } else { 0x00 });
+        let len = block.len() as u16;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(block);
+    }
+    out.extend_from_slice(&adler32(raw).to_be_bytes());
+    out
+}
+
+/// Encodes RGBA8888 pixels (`width * height * 4` bytes) as a PNG file.
+fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let stride = w * 4;
+
+    // Scanlines, each prefixed with filter type 0 (None).
+    let mut raw = Vec::with_capacity(h * (stride + 1));
+    for y in 0..h {
+        raw.push(0);
+        let start = y * stride;
+        match rgba.get(start..start + stride) {
+            Some(row) => raw.extend_from_slice(row),
+            None => raw.resize(raw.len() + stride, 0),
+        }
+    }
+
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // bit depth 8, RGBA, deflate, adaptive filter, no interlace
+    push_chunk(&mut out, b"IHDR", &ihdr);
+    push_chunk(&mut out, b"IDAT", &zlib_stored(&raw));
+    push_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc32_of_iend() {
+        assert_eq!(crc32(b"IEND"), 0xAE42_6082);
+    }
+
+    #[test]
+    fn adler32_of_wikipedia() {
+        assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
+    }
+
+    #[test]
+    fn png_has_signature_and_iend() {
+        let px = vec![0xFFu8; 2 * 3 * 4];
+        let png = encode_png(2, 3, &px);
+        assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+        assert_eq!(&png[png.len() - 4..], &0xAE42_6082u32.to_be_bytes());
+    }
+
+    #[test]
+    fn numbered_paths() {
+        assert_eq!(numbered_path("out.png", 123), "out_000123.png");
+    }
+
+    #[test]
+    fn systemtest_summary_parsing() {
+        assert_eq!(systemtest_failures("noise\nDone! Tests: 262. Failed: 0\n"), Some(0));
+        assert_eq!(systemtest_failures("Done! Tests: 262. Failed: 3"), Some(3));
+        assert_eq!(systemtest_failures("nothing here"), None);
+    }
+}

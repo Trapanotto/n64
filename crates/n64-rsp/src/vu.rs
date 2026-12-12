@@ -1,0 +1,886 @@
+//! RSP vector unit (COP2): registers, accumulator, flags, divide unit,
+//! computational instructions and LWC2/SWC2 loads/stores.
+//!
+//! Element 0 is the most significant (lowest-addressed) halfword of a
+//! register; byte 0 is the high byte of element 0.
+
+use crate::tables::{RCP_TABLE, RSQ_TABLE};
+
+/// One 128-bit vector register as 8 halfword elements.
+pub type VReg = [u16; 8];
+
+const fn gen_shuffle() -> [[u8; 8]; 16] {
+    let mut t = [[0u8; 8]; 16];
+    let mut e = 0;
+    while e < 16 {
+        let mut i = 0;
+        while i < 8 {
+            t[e][i] = match e {
+                0 | 1 => i,
+                2 | 3 => (i & !1) | (e & 1),
+                4..=7 => (i & !3) | (e & 3),
+                _ => e & 7,
+            } as u8;
+            i += 1;
+        }
+        e += 1;
+    }
+    t
+}
+
+/// Element selection for the `e` field: lane `i` of the operand reads
+/// element `SHUFFLE[e][i]` of VT.
+pub static SHUFFLE: [[u8; 8]; 16] = gen_shuffle();
+
+#[inline(always)]
+fn sclamp16(v: i32) -> u16 {
+    if v < -32768 {
+        0x8000
+    } else if v > 32767 {
+        0x7FFF
+    } else {
+        v as u16
+    }
+}
+
+#[inline(always)]
+fn sext7(v: u32) -> i32 {
+    ((v as i32) << 25) >> 25
+}
+
+#[derive(Clone)]
+pub struct Vu {
+    pub vr: [VReg; 32],
+    pub acc_h: VReg,
+    pub acc_m: VReg,
+    pub acc_l: VReg,
+    /// VCO low byte (carry).
+    pub vco_c: [bool; 8],
+    /// VCO high byte (not-equal).
+    pub vco_ne: [bool; 8],
+    /// VCC low byte (compare / "le").
+    pub vcc_lo: [bool; 8],
+    /// VCC high byte (clip / "ge").
+    pub vcc_hi: [bool; 8],
+    pub vce: [bool; 8],
+    pub div_in: u16,
+    pub div_out: u16,
+    pub div_dp: bool,
+}
+
+impl Default for Vu {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline(always)]
+fn pack(f: &[bool; 8]) -> u16 {
+    let mut v = 0u16;
+    for (i, &b) in f.iter().enumerate() {
+        v |= (b as u16) << i;
+    }
+    v
+}
+
+#[inline(always)]
+fn unpack(v: u16) -> [bool; 8] {
+    let mut f = [false; 8];
+    for (i, b) in f.iter_mut().enumerate() {
+        *b = (v >> i) & 1 != 0;
+    }
+    f
+}
+
+impl Vu {
+    pub fn new() -> Self {
+        Self {
+            vr: [[0; 8]; 32],
+            acc_h: [0; 8],
+            acc_m: [0; 8],
+            acc_l: [0; 8],
+            vco_c: [false; 8],
+            vco_ne: [false; 8],
+            vcc_lo: [false; 8],
+            vcc_hi: [false; 8],
+            vce: [false; 8],
+            div_in: 0,
+            div_out: 0,
+            div_dp: false,
+        }
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    #[inline(always)]
+    pub fn byte(&self, r: usize, b: usize) -> u8 {
+        let e = self.vr[r][(b >> 1) & 7];
+        if b & 1 == 0 {
+            (e >> 8) as u8
+        } else {
+            e as u8
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_byte(&mut self, r: usize, b: usize, v: u8) {
+        let e = &mut self.vr[r][(b >> 1) & 7];
+        if b & 1 == 0 {
+            *e = (*e & 0x00FF) | ((v as u16) << 8);
+        } else {
+            *e = (*e & 0xFF00) | v as u16;
+        }
+    }
+
+    /// Accumulator lane as a sign-extended 48-bit value.
+    #[inline(always)]
+    pub fn acc(&self, i: usize) -> i64 {
+        ((self.acc_h[i] as i16 as i64) << 32) | ((self.acc_m[i] as i64) << 16) | self.acc_l[i] as i64
+    }
+
+    #[inline(always)]
+    pub fn set_acc(&mut self, i: usize, v: i64) {
+        self.acc_h[i] = (v >> 32) as u16;
+        self.acc_m[i] = (v >> 16) as u16;
+        self.acc_l[i] = v as u16;
+    }
+
+    /// Clamp ACC[47:16] to 16 bits: in range → mid (or low if `lo`), else
+    /// `neg` / `pos`.
+    #[inline(always)]
+    fn sat(&self, i: usize, lo: bool, neg: u16, pos: u16) -> u16 {
+        let hm = ((self.acc_h[i] as i16 as i32) << 16) | self.acc_m[i] as i32;
+        if hm < -32768 {
+            neg
+        } else if hm > 32767 {
+            pos
+        } else if lo {
+            self.acc_l[i]
+        } else {
+            self.acc_m[i]
+        }
+    }
+
+    /// Unsigned clamp of ACC[47:16] used by VMULU/VMACU.
+    #[inline(always)]
+    fn usat(&self, i: usize) -> u16 {
+        let hm = ((self.acc_h[i] as i16 as i32) << 16) | self.acc_m[i] as i32;
+        if hm < 0 {
+            0
+        } else if hm > 0x7FFF {
+            0xFFFF
+        } else {
+            self.acc_m[i]
+        }
+    }
+
+    pub fn vco(&self) -> u16 {
+        pack(&self.vco_c) | (pack(&self.vco_ne) << 8)
+    }
+    pub fn vcc(&self) -> u16 {
+        pack(&self.vcc_lo) | (pack(&self.vcc_hi) << 8)
+    }
+    pub fn vce(&self) -> u16 {
+        pack(&self.vce)
+    }
+    pub fn set_vco(&mut self, v: u16) {
+        self.vco_c = unpack(v & 0xFF);
+        self.vco_ne = unpack(v >> 8);
+    }
+    pub fn set_vcc(&mut self, v: u16) {
+        self.vcc_lo = unpack(v & 0xFF);
+        self.vcc_hi = unpack(v >> 8);
+    }
+    pub fn set_vce(&mut self, v: u16) {
+        self.vce = unpack(v & 0xFF);
+    }
+
+    // ------------------------------------------------------------ moves
+
+    /// MFC2: element byte index `e` (0..15), wraps to byte 0 after 15.
+    pub fn mfc2(&self, vs: usize, e: usize) -> u32 {
+        let hi = self.byte(vs, e & 15) as u16;
+        let lo = self.byte(vs, (e + 1) & 15) as u16;
+        ((hi << 8) | lo) as i16 as i32 as u32
+    }
+
+    /// MTC2: writes bytes e and e+1; at e = 15 only byte 15 is written.
+    pub fn mtc2(&mut self, vt: usize, e: usize, v: u32) {
+        let e = e & 15;
+        self.set_byte(vt, e, (v >> 8) as u8);
+        if e != 15 {
+            self.set_byte(vt, e + 1, v as u8);
+        }
+    }
+
+    pub fn cfc2(&self, rd: usize) -> u32 {
+        let v = match rd & 3 {
+            0 => self.vco(),
+            1 => self.vcc(),
+            _ => self.vce(),
+        };
+        v as i16 as i32 as u32
+    }
+
+    pub fn ctc2(&mut self, rd: usize, v: u32) {
+        match rd & 3 {
+            0 => self.set_vco(v as u16),
+            1 => self.set_vcc(v as u16),
+            _ => self.set_vce(v as u16),
+        }
+    }
+
+    // ------------------------------------------------------- computational
+
+    /// Execute a COP2 computational instruction (bit 25 set).
+    pub fn execute(&mut self, instr: u32) {
+        let e = ((instr >> 21) & 15) as usize;
+        let vt_i = ((instr >> 16) & 31) as usize;
+        let vs_i = ((instr >> 11) & 31) as usize;
+        let vd_i = ((instr >> 6) & 31) as usize;
+        let vs = self.vr[vs_i];
+        let vt = self.vr[vt_i];
+        let sh = &SHUFFLE[e];
+        let mut t = [0u16; 8];
+        for i in 0..8 {
+            t[i] = vt[sh[i] as usize];
+        }
+        let mut out = [0u16; 8];
+
+        match instr & 63 {
+            // ---------------------------------------------------- multiply
+            0x00 | 0x01 => {
+                // VMULF / VMULU
+                let u = instr & 1 != 0;
+                for i in 0..8 {
+                    let p = (vs[i] as i16 as i64) * (t[i] as i16 as i64) * 2 + 0x8000;
+                    self.set_acc(i, p);
+                    out[i] = if u { self.usat(i) } else { self.sat(i, false, 0x8000, 0x7FFF) };
+                }
+            }
+            0x08 | 0x09 => {
+                // VMACF / VMACU
+                let u = instr & 1 != 0;
+                for i in 0..8 {
+                    let p = (vs[i] as i16 as i64) * (t[i] as i16 as i64) * 2;
+                    let a = self.acc(i) + p;
+                    self.set_acc(i, a);
+                    out[i] = if u { self.usat(i) } else { self.sat(i, false, 0x8000, 0x7FFF) };
+                }
+            }
+            0x04 | 0x0C => {
+                // VMUDL / VMADL
+                let accum = instr & 8 != 0;
+                for i in 0..8 {
+                    let p = ((vs[i] as u32 * t[i] as u32) >> 16) as i64;
+                    let a = if accum { self.acc(i) + p } else { p };
+                    self.set_acc(i, a);
+                    out[i] = self.sat(i, true, 0, 0xFFFF);
+                }
+            }
+            0x05 | 0x0D => {
+                // VMUDM / VMADM
+                let accum = instr & 8 != 0;
+                for i in 0..8 {
+                    let p = (vs[i] as i16 as i64) * (t[i] as i64);
+                    let a = if accum { self.acc(i) + p } else { p };
+                    self.set_acc(i, a);
+                    out[i] = self.sat(i, false, 0x8000, 0x7FFF);
+                }
+            }
+            0x06 | 0x0E => {
+                // VMUDN / VMADN
+                let accum = instr & 8 != 0;
+                for i in 0..8 {
+                    let p = (vs[i] as i64) * (t[i] as i16 as i64);
+                    let a = if accum { self.acc(i) + p } else { p };
+                    self.set_acc(i, a);
+                    out[i] = self.sat(i, true, 0, 0xFFFF);
+                }
+            }
+            0x07 | 0x0F => {
+                // VMUDH / VMADH
+                let accum = instr & 8 != 0;
+                for i in 0..8 {
+                    let p = ((vs[i] as i16 as i64) * (t[i] as i16 as i64)) << 16;
+                    let a = if accum { self.acc(i) + p } else { p };
+                    self.set_acc(i, a);
+                    out[i] = self.sat(i, false, 0x8000, 0x7FFF);
+                }
+            }
+            0x03 => {
+                // VMULQ
+                for i in 0..8 {
+                    let mut p = (vs[i] as i16 as i32) * (t[i] as i16 as i32);
+                    if p < 0 {
+                        p += 31;
+                    }
+                    self.acc_h[i] = (p >> 16) as u16;
+                    self.acc_m[i] = p as u16;
+                    self.acc_l[i] = 0;
+                    out[i] = sclamp16(p >> 1) & !15;
+                }
+            }
+            0x0B => {
+                // VMACQ
+                for i in 0..8 {
+                    let mut p = ((self.acc_h[i] as i32) << 16) | self.acc_m[i] as i32;
+                    if p < 0 && p & 0x20 == 0 {
+                        p += 32;
+                    } else if p >= 32 && p & 0x20 == 0 {
+                        p -= 32;
+                    }
+                    self.acc_h[i] = (p >> 16) as u16;
+                    self.acc_m[i] = p as u16;
+                    out[i] = sclamp16(p >> 1) & !15;
+                }
+            }
+            0x02 | 0x0A => {
+                // VRNDP / VRNDN (vs field bit 0 selects shift by 16)
+                let neg = instr & 8 != 0;
+                for i in 0..8 {
+                    let mut p = t[i] as i16 as i64;
+                    if vs_i & 1 != 0 {
+                        p <<= 16;
+                    }
+                    let mut a = self.acc(i);
+                    if (!neg && a >= 0) || (neg && a < 0) {
+                        a += p;
+                    }
+                    self.set_acc(i, a);
+                    out[i] = self.sat(i, false, 0x8000, 0x7FFF);
+                }
+            }
+            // ------------------------------------------------------ add
+            0x10 => {
+                // VADD
+                for i in 0..8 {
+                    let r = vs[i] as i16 as i32 + t[i] as i16 as i32 + self.vco_c[i] as i32;
+                    self.acc_l[i] = r as u16;
+                    out[i] = sclamp16(r);
+                }
+                self.vco_c = [false; 8];
+                self.vco_ne = [false; 8];
+            }
+            0x11 => {
+                // VSUB
+                for i in 0..8 {
+                    let r = vs[i] as i16 as i32 - t[i] as i16 as i32 - self.vco_c[i] as i32;
+                    self.acc_l[i] = r as u16;
+                    out[i] = sclamp16(r);
+                }
+                self.vco_c = [false; 8];
+                self.vco_ne = [false; 8];
+            }
+            0x13 => {
+                // VABS
+                for i in 0..8 {
+                    let s = vs[i] as i16;
+                    let r = if s < 0 {
+                        if t[i] == 0x8000 {
+                            self.acc_l[i] = 0x8000;
+                            out[i] = 0x7FFF;
+                            continue;
+                        }
+                        (t[i] as i16).wrapping_neg() as u16
+                    } else if s > 0 {
+                        t[i]
+                    } else {
+                        0
+                    };
+                    self.acc_l[i] = r;
+                    out[i] = r;
+                }
+            }
+            0x14 => {
+                // VADDC
+                for i in 0..8 {
+                    let r = vs[i] as u32 + t[i] as u32;
+                    self.acc_l[i] = r as u16;
+                    out[i] = r as u16;
+                    self.vco_c[i] = r >> 16 != 0;
+                    self.vco_ne[i] = false;
+                }
+            }
+            0x15 => {
+                // VSUBC
+                for i in 0..8 {
+                    let r = vs[i] as i32 - t[i] as i32;
+                    self.acc_l[i] = r as u16;
+                    out[i] = r as u16;
+                    self.vco_c[i] = r < 0;
+                    self.vco_ne[i] = r != 0;
+                }
+            }
+            0x1D => {
+                // VSAR: read accumulator slice; accumulator unchanged.
+                out = match e {
+                    8 => self.acc_h,
+                    9 => self.acc_m,
+                    10 => self.acc_l,
+                    _ => [0; 8],
+                };
+            }
+            // ------------------------------------------------------ select
+            0x20 => {
+                // VLT
+                for i in 0..8 {
+                    let (a, b) = (vs[i] as i16, t[i] as i16);
+                    let l = a < b || (a == b && self.vco_c[i] && self.vco_ne[i]);
+                    self.vcc_lo[i] = l;
+                    self.acc_l[i] = if l { vs[i] } else { t[i] };
+                    out[i] = self.acc_l[i];
+                }
+                self.vcc_hi = [false; 8];
+                self.vco_c = [false; 8];
+                self.vco_ne = [false; 8];
+            }
+            0x21 => {
+                // VEQ
+                for i in 0..8 {
+                    let l = vs[i] == t[i] && !self.vco_ne[i];
+                    self.vcc_lo[i] = l;
+                    self.acc_l[i] = if l { vs[i] } else { t[i] };
+                    out[i] = self.acc_l[i];
+                }
+                self.vcc_hi = [false; 8];
+                self.vco_c = [false; 8];
+                self.vco_ne = [false; 8];
+            }
+            0x22 => {
+                // VNE
+                for i in 0..8 {
+                    let l = vs[i] != t[i] || self.vco_ne[i];
+                    self.vcc_lo[i] = l;
+                    self.acc_l[i] = if l { vs[i] } else { t[i] };
+                    out[i] = self.acc_l[i];
+                }
+                self.vcc_hi = [false; 8];
+                self.vco_c = [false; 8];
+                self.vco_ne = [false; 8];
+            }
+            0x23 => {
+                // VGE
+                for i in 0..8 {
+                    let (a, b) = (vs[i] as i16, t[i] as i16);
+                    let l = a > b || (a == b && !(self.vco_c[i] && self.vco_ne[i]));
+                    self.vcc_lo[i] = l;
+                    self.acc_l[i] = if l { vs[i] } else { t[i] };
+                    out[i] = self.acc_l[i];
+                }
+                self.vcc_hi = [false; 8];
+                self.vco_c = [false; 8];
+                self.vco_ne = [false; 8];
+            }
+            0x24 => {
+                // VCL
+                for i in 0..8 {
+                    let s = vs[i];
+                    let tt = t[i];
+                    let r = if self.vco_c[i] {
+                        if !self.vco_ne[i] {
+                            let sum = s as u32 + tt as u32;
+                            let carry = sum > 0xFFFF;
+                            let zero = sum & 0xFFFF == 0;
+                            self.vcc_lo[i] = if self.vce[i] { zero || !carry } else { zero && !carry };
+                        }
+                        if self.vcc_lo[i] {
+                            tt.wrapping_neg()
+                        } else {
+                            s
+                        }
+                    } else {
+                        if !self.vco_ne[i] {
+                            self.vcc_hi[i] = s >= tt;
+                        }
+                        if self.vcc_hi[i] {
+                            tt
+                        } else {
+                            s
+                        }
+                    };
+                    self.acc_l[i] = r;
+                    out[i] = r;
+                }
+                self.vco_c = [false; 8];
+                self.vco_ne = [false; 8];
+                self.vce = [false; 8];
+            }
+            0x25 => {
+                // VCH
+                for i in 0..8 {
+                    let s = vs[i] as i16 as i32;
+                    let tt = t[i] as i16 as i32;
+                    let r;
+                    if (s ^ tt) < 0 {
+                        let sum = s + tt;
+                        let le = sum <= 0;
+                        self.vcc_lo[i] = le;
+                        self.vcc_hi[i] = tt < 0;
+                        self.vce[i] = sum == -1;
+                        self.vco_ne[i] = !(sum == 0 || sum == -1);
+                        self.vco_c[i] = true;
+                        r = if le { (tt as u16).wrapping_neg() } else { s as u16 };
+                    } else {
+                        let diff = s - tt;
+                        let ge = diff >= 0;
+                        self.vcc_hi[i] = ge;
+                        self.vcc_lo[i] = tt < 0;
+                        self.vce[i] = false;
+                        self.vco_ne[i] = diff != 0;
+                        self.vco_c[i] = false;
+                        r = if ge { tt as u16 } else { s as u16 };
+                    }
+                    self.acc_l[i] = r;
+                    out[i] = r;
+                }
+            }
+            0x26 => {
+                // VCR
+                for i in 0..8 {
+                    let s = vs[i] as i16 as i32;
+                    let tt = t[i] as i16 as i32;
+                    let r;
+                    if (s ^ tt) < 0 {
+                        self.vcc_hi[i] = tt < 0;
+                        let le = s + tt + 1 <= 0;
+                        self.vcc_lo[i] = le;
+                        r = if le { !(tt as u16) } else { s as u16 };
+                    } else {
+                        self.vcc_lo[i] = tt < 0;
+                        let ge = s - tt >= 0;
+                        self.vcc_hi[i] = ge;
+                        r = if ge { tt as u16 } else { s as u16 };
+                    }
+                    self.acc_l[i] = r;
+                    out[i] = r;
+                }
+                self.vco_c = [false; 8];
+                self.vco_ne = [false; 8];
+                self.vce = [false; 8];
+            }
+            0x27 => {
+                // VMRG
+                for i in 0..8 {
+                    self.acc_l[i] = if self.vcc_lo[i] { vs[i] } else { t[i] };
+                    out[i] = self.acc_l[i];
+                }
+                self.vco_c = [false; 8];
+                self.vco_ne = [false; 8];
+            }
+            // ------------------------------------------------------ logical
+            0x28..=0x2D => {
+                let f = instr & 63;
+                for i in 0..8 {
+                    let r = match f {
+                        0x28 => vs[i] & t[i],
+                        0x29 => !(vs[i] & t[i]),
+                        0x2A => vs[i] | t[i],
+                        0x2B => !(vs[i] | t[i]),
+                        0x2C => vs[i] ^ t[i],
+                        _ => !(vs[i] ^ t[i]),
+                    };
+                    self.acc_l[i] = r;
+                    out[i] = r;
+                }
+            }
+            // ------------------------------------------------------ divide
+            0x30 | 0x31 | 0x34 | 0x35 => {
+                // VRCP / VRCPL / VRSQ / VRSQL
+                let low = instr & 1 != 0;
+                let sqrt = instr & 4 != 0;
+                let elem = vt[e & 7];
+                let input: i32 = if low && self.div_dp {
+                    ((self.div_in as i32) << 16) | elem as i32
+                } else {
+                    elem as i16 as i32
+                };
+                let result = Self::divide(input, sqrt);
+                self.div_dp = false;
+                self.div_out = (result >> 16) as u16;
+                self.acc_l = t;
+                self.vr[vd_i][vs_i & 7] = result as u16;
+                return;
+            }
+            0x32 | 0x36 => {
+                // VRCPH / VRSQH
+                self.acc_l = t;
+                self.div_dp = true;
+                self.div_in = vt[e & 7];
+                self.vr[vd_i][vs_i & 7] = self.div_out;
+                return;
+            }
+            0x33 => {
+                // VMOV
+                let de = vs_i & 7;
+                self.vr[vd_i][de] = vt[sh[de] as usize];
+                self.acc_l = t;
+                return;
+            }
+            // ------------------------------------------- reserved / nops
+            0x12 | 0x16..=0x1C | 0x1E | 0x1F | 0x2E | 0x2F => {
+                // Unimplemented opcodes: ACC low = VS + VT, VD = 0.
+                for i in 0..8 {
+                    self.acc_l[i] = vs[i].wrapping_add(t[i]);
+                }
+                // out stays zero
+            }
+            _ => {
+                // VNOP (0x37), VNULL (0x3F) and 0x38..0x3E: no effect.
+                return;
+            }
+        }
+        self.vr[vd_i] = out;
+    }
+
+    /// Shared VRCP/VRSQ datapath. Returns the 32-bit result.
+    #[inline]
+    pub fn divide(input: i32, sqrt: bool) -> u32 {
+        let mask = input >> 31;
+        let mut data = input ^ mask;
+        if input > -32768 {
+            data = data.wrapping_sub(mask);
+        }
+        if data == 0 {
+            0x7FFF_FFFF
+        } else if input == -32768 {
+            0xFFFF_0000
+        } else {
+            let shift = (data as u32).leading_zeros();
+            let index = ((((data as u32 as u64) << shift) & 0x7FC0_0000) >> 22) as usize;
+            let r = if sqrt {
+                let v = RSQ_TABLE[(index & 0x1FE) | (shift as usize & 1)] as i32;
+                ((0x10000 | v) << 14) >> ((31 - shift) >> 1)
+            } else {
+                let v = RCP_TABLE[index] as i32;
+                ((0x10000 | v) << 14) >> (31 - shift)
+            };
+            (r ^ mask) as u32
+        }
+    }
+
+    // ------------------------------------------------------- loads/stores
+
+    /// LWC2. `base` is the value of GPR rs; `dmem` is the 4 KiB DMEM.
+    pub fn load(&mut self, instr: u32, base: u32, dmem: &[u8]) {
+        let vt = ((instr >> 16) & 31) as usize;
+        let op = (instr >> 11) & 31;
+        let e = ((instr >> 7) & 15) as usize;
+        let off = sext7(instr);
+        let rd = |a: u32| dmem[(a & 0xFFF) as usize];
+        match op {
+            0..=3 => {
+                // LBV LSV LLV LDV
+                let n = 1usize << op;
+                let mut addr = base.wrapping_add((off << op) as u32);
+                let end = (e + n).min(16);
+                for b in e..end {
+                    self.set_byte(vt, b, rd(addr));
+                    addr = addr.wrapping_add(1);
+                }
+            }
+            4 => {
+                // LQV
+                let mut addr = base.wrapping_add((off << 4) as u32);
+                let end = (16 + e - (addr & 15) as usize).min(16);
+                for b in e..end {
+                    self.set_byte(vt, b, rd(addr));
+                    addr = addr.wrapping_add(1);
+                }
+            }
+            5 => {
+                // LRV
+                let addr = base.wrapping_add((off << 4) as u32);
+                let start = 16 + e as i32 - (addr & 15) as i32;
+                let mut a = addr & !15;
+                if start < 16 {
+                    for b in start.max(0) as usize..16 {
+                        // start >= e >= 0 always, max() only for safety
+                        self.set_byte(vt, b, rd(a));
+                        a = a.wrapping_add(1);
+                    }
+                }
+            }
+            6 | 7 => {
+                // LPV / LUV
+                let shift = if op == 6 { 8 } else { 7 };
+                let addr = base.wrapping_add((off << 3) as u32);
+                let index = (addr & 7).wrapping_sub(e as u32);
+                let a = addr & !7;
+                for i in 0..8u32 {
+                    self.vr[vt][i as usize] =
+                        (rd(a.wrapping_add(index.wrapping_add(i) & 15)) as u16) << shift;
+                }
+            }
+            8 => {
+                // LHV
+                let addr = base.wrapping_add((off << 4) as u32);
+                let index = (addr & 7).wrapping_sub(e as u32);
+                let a = addr & !7;
+                for i in 0..8u32 {
+                    self.vr[vt][i as usize] =
+                        (rd(a.wrapping_add(index.wrapping_add(i * 2) & 15)) as u16) << 7;
+                }
+            }
+            9 => {
+                // LFV
+                let addr = base.wrapping_add((off << 4) as u32);
+                let index = (addr & 7).wrapping_sub(e as u32);
+                let a = addr & !7;
+                let mut tmp = [0u16; 8];
+                for i in 0..4u32 {
+                    tmp[i as usize] = (rd(a.wrapping_add(index.wrapping_add(i * 4) & 15)) as u16) << 7;
+                    tmp[i as usize + 4] =
+                        (rd(a.wrapping_add(index.wrapping_add(i * 4 + 8) & 15)) as u16) << 7;
+                }
+                let end = (e + 8).min(16);
+                for b in e..end {
+                    let v = if b & 1 == 0 { (tmp[b >> 1] >> 8) as u8 } else { tmp[b >> 1] as u8 };
+                    self.set_byte(vt, b, v);
+                }
+            }
+            10 => {
+                // LWV: not implemented in hardware, no effect.
+            }
+            11 => {
+                // LTV
+                let addr = base.wrapping_add((off << 4) as u32);
+                let begin = addr & !7;
+                let mut a = begin.wrapping_add((e as u32 + (addr & 8)) & 15);
+                let vbase = vt & !7;
+                let mut voff = e >> 1;
+                let end = begin.wrapping_add(16);
+                for i in 0..8 {
+                    let hi = rd(a);
+                    a = a.wrapping_add(1);
+                    if a == end {
+                        a = begin;
+                    }
+                    let lo = rd(a);
+                    a = a.wrapping_add(1);
+                    if a == end {
+                        a = begin;
+                    }
+                    self.vr[vbase + voff][i] = ((hi as u16) << 8) | lo as u16;
+                    voff = (voff + 1) & 7;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// SWC2. `base` is the value of GPR rs; `dmem` is the 4 KiB DMEM.
+    pub fn store(&self, instr: u32, base: u32, dmem: &mut [u8]) {
+        let vt = ((instr >> 16) & 31) as usize;
+        let op = (instr >> 11) & 31;
+        let e = ((instr >> 7) & 15) as usize;
+        let off = sext7(instr);
+        let mut wr = |a: u32, v: u8| dmem[(a & 0xFFF) as usize] = v;
+        match op {
+            0..=3 => {
+                // SBV SSV SLV SDV
+                let n = 1usize << op;
+                let mut addr = base.wrapping_add((off << op) as u32);
+                for b in e..e + n {
+                    wr(addr, self.byte(vt, b & 15));
+                    addr = addr.wrapping_add(1);
+                }
+            }
+            4 => {
+                // SQV
+                let mut addr = base.wrapping_add((off << 4) as u32);
+                let end = e + 16 - (addr & 15) as usize;
+                for b in e..end {
+                    wr(addr, self.byte(vt, b & 15));
+                    addr = addr.wrapping_add(1);
+                }
+            }
+            5 => {
+                // SRV
+                let addr = base.wrapping_add((off << 4) as u32);
+                let end = e + (addr & 15) as usize;
+                let bse = 16 - (addr & 15) as usize;
+                let mut a = addr & !15;
+                for b in e..end {
+                    wr(a, self.byte(vt, (b + bse) & 15));
+                    a = a.wrapping_add(1);
+                }
+            }
+            6 | 7 => {
+                // SPV / SUV
+                let addr = base.wrapping_add((off << 3) as u32);
+                let mut a = addr;
+                for b in e..e + 8 {
+                    let packed_half = (b & 15) < 8;
+                    let v = if packed_half == (op == 6) {
+                        self.byte(vt, (b & 7) << 1)
+                    } else {
+                        (self.vr[vt][b & 7] >> 7) as u8
+                    };
+                    wr(a, v);
+                    a = a.wrapping_add(1);
+                }
+            }
+            8 => {
+                // SHV
+                let addr = base.wrapping_add((off << 4) as u32);
+                let index = addr & 7;
+                let a = addr & !7;
+                for i in 0..8usize {
+                    let b = e + i * 2;
+                    let v = ((self.byte(vt, b & 15) as u32) << 1) | ((self.byte(vt, (b + 1) & 15) as u32) >> 7);
+                    wr(a.wrapping_add(index.wrapping_add(i as u32 * 2) & 15), v as u8);
+                }
+            }
+            9 => {
+                // SFV
+                let addr = base.wrapping_add((off << 4) as u32);
+                let index = addr & 7;
+                let a = addr & !7;
+                let order: Option<[usize; 4]> = match e {
+                    0 | 15 => Some([0, 1, 2, 3]),
+                    1 => Some([6, 7, 4, 5]),
+                    4 => Some([1, 2, 3, 0]),
+                    5 => Some([7, 4, 5, 6]),
+                    8 => Some([4, 5, 6, 7]),
+                    11 => Some([3, 0, 1, 2]),
+                    12 => Some([5, 6, 7, 4]),
+                    _ => None,
+                };
+                for i in 0..4u32 {
+                    let v = match order {
+                        Some(o) => (self.vr[vt][o[i as usize]] >> 7) as u8,
+                        None => 0,
+                    };
+                    wr(a.wrapping_add(index.wrapping_add(i * 4) & 15), v);
+                }
+            }
+            10 => {
+                // SWV
+                let addr = base.wrapping_add((off << 4) as u32);
+                let mut bse = addr & 7;
+                let a = addr & !7;
+                for b in e..e + 16 {
+                    wr(a.wrapping_add(bse & 15), self.byte(vt, b & 15));
+                    bse += 1;
+                }
+            }
+            11 => {
+                // STV
+                let addr = base.wrapping_add((off << 4) as u32);
+                let start = vt & !7;
+                let mut element = 16 - (e & !1);
+                let mut bse = (addr & 7).wrapping_sub((e & !1) as u32);
+                let a = addr & !7;
+                for r in start..start + 8 {
+                    for _ in 0..2 {
+                        wr(a.wrapping_add(bse & 15), self.byte(r, element & 15));
+                        bse = bse.wrapping_add(1);
+                        element += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}

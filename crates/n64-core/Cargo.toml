@@ -1,0 +1,10 @@
+[package]
+name = "n64-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+n64-common = { path = "../n64-common" }
+n64-cpu = { path = "../n64-cpu" }
+n64-rsp = { path = "../n64-rsp" }
+n64-rdp = { path = "../n64-rdp" }
