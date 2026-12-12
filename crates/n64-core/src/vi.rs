@@ -23,6 +23,8 @@ pub struct Vi {
     pub width: u32,
     pub height: u32,
     pub frame_done: bool,
+    /// `latched` holds the registers sampled for the current field.
+    pub latch_valid: bool,
 }
 
 fn line_fp(line_clocks: u32) -> u64 {
@@ -41,6 +43,7 @@ impl Vi {
             width: 320,
             height: 240,
             frame_done: false,
+            latch_valid: false,
         }
         .with_black()
     }
@@ -197,11 +200,21 @@ impl System {
             } else {
                 vi.field = 0;
             }
-            // End of field: build the frame from the registers latched at
-            // the start of this field, then latch the current ones.
+            // End of field: build the frame from the registers latched when
+            // this field's active video began.
+            if !vi.latch_valid {
+                vi.latched = vi.regs;
+            }
             vi.render(&self.rdram);
-            vi.latched = vi.regs;
+            vi.latch_valid = false;
             vi.frame_done = true;
+        }
+        // The VI samples ORIGIN etc. as active video starts. Games swap
+        // buffers in their vertical-interrupt handler just before that, so
+        // latching any earlier would show the buffer still being drawn.
+        if !vi.latch_valid && vi.half >= ((vi.regs[10] >> 16) & 0x3FE) {
+            vi.latched = vi.regs;
+            vi.latch_valid = true;
         }
         let hit = (vi.half & !1) == (vi.regs[3] & 0x3FE);
         vi.next_fp += line_fp(vi.line_clocks());

@@ -1,3 +1,7 @@
 /target/
 /tests/roms/
 /web/pkg/
+*.z64
+*.n64
+*.v64
+*.N64
