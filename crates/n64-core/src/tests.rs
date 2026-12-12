@@ -422,3 +422,30 @@ fn mi_repeat_mode_repeats_next_rdram_write() {
     assert_eq!(s.read_u64(0x1000), 0);
     assert_eq!(s.read_u64(0x1800), 0);
 }
+
+#[test]
+fn subword_stores_drive_whole_register_onto_32bit_targets() {
+    let mut s = sys();
+    let r = 0x1234_5678u64;
+    // SP memory / PIF RAM: the whole shifted register lands in the word.
+    s.store_u8(0x0400_0005, r);
+    assert_eq!(s.read_u32(0x0400_0004), 0x5678_0000);
+    s.store_u8(0x0400_000F, r);
+    assert_eq!(s.read_u32(0x0400_000C), 0x1234_5678);
+    s.store_u16(0x1FC0_07C2, r);
+    assert_eq!(s.read_u32(0x1FC0_07C0), 0x1234_5678);
+    s.store_u8(0x1FC0_07C2, r);
+    assert_eq!(s.read_u32(0x1FC0_07C0), 0x3456_7800);
+    // Cartridge space latches the bus word.
+    s.store_u8(0x1000_0001, r);
+    assert_eq!(s.read_u32(0x1000_0000), 0x5678_0000);
+    // RDRAM normally takes only the addressed byte...
+    s.write_u32(0x2000, 0xFFFF_FFFF);
+    s.store_u8(0x2001, r);
+    assert_eq!(s.read_u32(0x2000), 0xFF78_FFFF);
+    // ...but in repeat mode the whole bus word is repeated.
+    s.write_u32(0x0430_0000, 0x100 | 7);
+    s.store_u8(0x2001, r);
+    assert_eq!(s.read_u32(0x2000), 0xFF78_0000);
+    assert_eq!(s.read_u32(0x2004), 0x5678_0000);
+}

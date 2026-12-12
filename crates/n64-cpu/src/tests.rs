@@ -1160,3 +1160,44 @@ fn reverse_endian_user_mode_fetch_and_data() {
     assert_eq!(m.r(3), 0xFFFF_FFFF_FFFF_FF88);
     assert_eq!(m.r(4), 0x5566_7788);
 }
+
+/// Bus that records the full register passed to sub-word stores.
+struct StoreSpy {
+    inner: TestBus,
+    stores: Vec<(u32, u64, u8)>,
+}
+
+impl Bus for StoreSpy {
+    fn read_u8(&mut self, a: u32) -> u8 { self.inner.read_u8(a) }
+    fn read_u16(&mut self, a: u32) -> u16 { self.inner.read_u16(a) }
+    fn read_u32(&mut self, a: u32) -> u32 { self.inner.read_u32(a) }
+    fn read_u64(&mut self, a: u32) -> u64 { self.inner.read_u64(a) }
+    fn write_u8(&mut self, a: u32, v: u8) { self.inner.write_u8(a, v) }
+    fn write_u16(&mut self, a: u32, v: u16) { self.inner.write_u16(a, v) }
+    fn write_u32(&mut self, a: u32, v: u32) { self.inner.write_u32(a, v) }
+    fn write_u64(&mut self, a: u32, v: u64) { self.inner.write_u64(a, v) }
+    fn store_u8(&mut self, a: u32, reg: u64) {
+        self.stores.push((a, reg, 1));
+        self.inner.write_u8(a, reg as u8)
+    }
+    fn store_u16(&mut self, a: u32, reg: u64) {
+        self.stores.push((a, reg, 2));
+        self.inner.write_u16(a, reg as u16)
+    }
+}
+
+#[test]
+fn sb_sh_pass_full_register_to_bus() {
+    let sb = |rt: u32, off: i32, base: u32| it(0x28, base, rt, off);
+    let sh = |rt: u32, off: i32, base: u32| it(0x29, base, rt, off);
+    let m = M::uncached(&[sb(1, 1, 10), sh(1, 2, 10)]);
+    let mut cpu = m.cpu;
+    let mut bus = StoreSpy { inner: m.bus, stores: Vec::new() };
+    cpu.set_gpr(1, 0x1234_5678);
+    cpu.set_gpr(10, KSEG1 + 0x800);
+    for _ in 0..200 {
+        cpu.cycle(&mut bus);
+    }
+    assert_eq!(bus.stores, vec![(0x801, 0x1234_5678, 1), (0x802, 0x1234_5678, 2)]);
+    assert_eq!(bus.inner.read_u32(0x800), 0x0078_5678);
+}

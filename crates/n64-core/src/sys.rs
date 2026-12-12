@@ -311,6 +311,34 @@ impl System {
         }
     }
 
+    /// Slow path of an 8/16-bit CPU store of `bytes` bytes at `a`. `word`
+    /// is the 32-bit value the CPU drives on the bus: the store register
+    /// shifted so its low byte/halfword sits in the addressed lane (bits of
+    /// the register above it land in the lower-addressed lanes).
+    /// Memory-like regions only take the addressed bytes; RDRAM in repeat
+    /// mode and the 32-bit RCP/PI targets take the whole word.
+    #[cold]
+    fn sub_store(&mut self, a: u32, bytes: u32, word: u32) {
+        if (a as usize) < RDRAM_SIZE {
+            if self.mi.init_mode {
+                return self.rdram_repeat_write(a, (word as u64) << 32 | word as u64);
+            }
+            let sh = 24 - 8 * (a & 3) - 8 * (bytes - 1);
+            for i in 0..bytes {
+                self.rdram[(a + i) as usize] = (word >> (sh + 8 * (bytes - 1 - i))) as u8;
+            }
+            return;
+        }
+        let al = a & !3;
+        if mem_like(a) {
+            let lane = if bytes == 1 { 0xFFu32 << (24 - 8 * (a & 3)) } else { 0xFFFFu32 << (16 - 8 * (a & 2)) };
+            let w = (self.read_slow(al) & !lane) | (word & lane);
+            self.write_slow(al, w);
+        } else {
+            self.write_slow(al, word);
+        }
+    }
+
     fn cart_write32(&mut self, a: u32, v: u32) {
         if (ISV_BASE..ISV_BASE + 0x1_0000).contains(&a) {
             let o = (a & 0xFFFC) as usize;
@@ -382,41 +410,40 @@ impl Bus for System {
 
     #[inline]
     fn write_u8(&mut self, a: u32, v: u8) {
-        if (a as usize) < RDRAM_SIZE {
-            if self.mi.init_mode {
-                let w = (v as u32) << (24 - 8 * (a & 3));
-                return self.rdram_repeat_write(a, (w as u64) << 32 | w as u64);
-            }
+        if (a as usize) < RDRAM_SIZE && !self.mi.init_mode {
             self.rdram[a as usize] = v;
             return;
         }
-        let (al, sh) = (a & !3, 24 - 8 * (a & 3));
-        if mem_like(a) {
-            let w = (self.read_slow(al) & !(0xFF << sh)) | (v as u32) << sh;
-            self.write_slow(al, w);
-        } else {
-            self.write_slow(al, (v as u32) << sh);
-        }
+        self.sub_store(a, 1, (v as u32) << (24 - 8 * (a & 3)));
     }
 
     #[inline]
     fn write_u16(&mut self, a: u32, v: u16) {
-        if (a as usize) < RDRAM_SIZE {
-            if self.mi.init_mode {
-                let w = (v as u32) << (16 - 8 * (a & 2));
-                return self.rdram_repeat_write(a, (w as u64) << 32 | w as u64);
-            }
+        if (a as usize) < RDRAM_SIZE && !self.mi.init_mode {
             let i = a as usize;
             self.rdram[i..i + 2].copy_from_slice(&v.to_be_bytes());
             return;
         }
-        let (al, sh) = (a & !3, 16 - 8 * (a & 2));
-        if mem_like(a) {
-            let w = (self.read_slow(al) & !(0xFFFF << sh)) | (v as u32) << sh;
-            self.write_slow(al, w);
-        } else {
-            self.write_slow(al, (v as u32) << sh);
+        self.sub_store(a, 2, (v as u32) << (16 - 8 * (a & 2)));
+    }
+
+    #[inline]
+    fn store_u8(&mut self, a: u32, reg: u64) {
+        if (a as usize) < RDRAM_SIZE && !self.mi.init_mode {
+            self.rdram[a as usize] = reg as u8;
+            return;
         }
+        self.sub_store(a, 1, (reg as u32) << (24 - 8 * (a & 3)));
+    }
+
+    #[inline]
+    fn store_u16(&mut self, a: u32, reg: u64) {
+        if (a as usize) < RDRAM_SIZE && !self.mi.init_mode {
+            let i = a as usize;
+            self.rdram[i..i + 2].copy_from_slice(&(reg as u16).to_be_bytes());
+            return;
+        }
+        self.sub_store(a, 2, (reg as u32) << (16 - 8 * (a & 2)));
     }
 
     #[inline]

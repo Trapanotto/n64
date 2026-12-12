@@ -38,6 +38,26 @@ pub trait Bus {
     fn write_u16(&mut self, paddr: u32, value: u16);
     fn write_u32(&mut self, paddr: u32, value: u32);
     fn write_u64(&mut self, paddr: u32, value: u64);
+
+    /// 8-bit CPU store (SB) with the full source register `reg`.
+    ///
+    /// On hardware the VR4300 drives a 32-bit data bus value of
+    /// `(reg as u32) << (8 * (3 - (paddr & 3)))`: the register's low byte
+    /// sits in the addressed byte lane and the register bits above it fill
+    /// the lower-addressed lanes. RDRAM only takes the addressed byte, but
+    /// 32-bit RCP/PI targets (SP memory, PIF RAM, cartridge space, RDRAM in
+    /// MI repeat mode) store the whole bus word. The default implementation
+    /// is a plain byte write.
+    fn store_u8(&mut self, paddr: u32, reg: u64) {
+        self.write_u8(paddr, reg as u8)
+    }
+
+    /// 16-bit CPU store (SH) with the full source register `reg`; the bus
+    /// word is `(reg as u32) << (8 * (2 - (paddr & 2)))`. See
+    /// [`Bus::store_u8`]. The default implementation is a plain halfword write.
+    fn store_u16(&mut self, paddr: u32, reg: u64) {
+        self.write_u16(paddr, reg as u16)
+    }
 }
 
 /// Simple flat-RAM bus for unit tests of the component crates.

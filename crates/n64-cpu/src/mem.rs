@@ -215,12 +215,12 @@ impl Cpu {
             }
             SB => {
                 {
-                    bus.write_u8(p, l.data as u8);
+                    bus.store_u8(p, l.data);
                 }
             }
             SH => {
                 {
-                    bus.write_u16(p, l.data as u16);
+                    bus.store_u16(p, l.data);
                 }
             }
             SW | SWC1 => {
