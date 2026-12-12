@@ -618,7 +618,7 @@ impl Vu {
                 return;
             }
             // ------------------------------------------- reserved / nops
-            0x12 | 0x16..=0x1C | 0x1E | 0x1F | 0x2E | 0x2F => {
+            0x12 | 0x16..=0x1C | 0x1E | 0x1F | 0x2E | 0x2F | 0x38..=0x3E => {
                 // Unimplemented opcodes: ACC low = VS + VT, VD = 0.
                 for i in 0..8 {
                     self.acc_l[i] = vs[i].wrapping_add(t[i]);
@@ -626,7 +626,7 @@ impl Vu {
                 // out stays zero
             }
             _ => {
-                // VNOP (0x37), VNULL (0x3F) and 0x38..0x3E: no effect.
+                // VNOP (0x37) and VNULL (0x3F): no effect.
                 return;
             }
         }

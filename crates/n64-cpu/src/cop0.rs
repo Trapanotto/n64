@@ -72,13 +72,16 @@ impl Default for TlbEntry {
 
 impl TlbEntry {
     fn make(mask: u64, hi: u64, lo0: u64, lo1: u64) -> Self {
-        let mask = mask & 0x01FF_E000;
+        // The TLB stores the mask as 6 bit pairs (bits 24:13); each pair is
+        // taken from its upper bit.
+        let upper = mask & 0x0155_4000;
+        let mask = (upper | (upper >> 1)) & 0x01FF_E000;
         let global = lo0 & lo1 & 1 != 0;
         Self {
             mask,
             hi: hi & ENTRYHI_MASK & !mask,
-            lo0: lo0 & 0x3FFF_FFFE,
-            lo1: lo1 & 0x3FFF_FFFE,
+            lo0: lo0 & 0x03FF_FFFE,
+            lo1: lo1 & 0x03FF_FFFE,
             global,
             cmp64: VPN2_64 & !mask,
             cmp32: VPN2_32 & !mask,
@@ -109,6 +112,12 @@ impl Cpu {
             _ => st & 0x20 != 0,
         };
         (ksu, is64)
+    }
+
+    /// Status.RE in effect: reverse endianness applies in user mode only.
+    #[inline]
+    pub(crate) fn reverse_endian(&self) -> bool {
+        self.cp0[STATUS] & (1 << 25) != 0 && self.mode().0 == 2
     }
 
     /// True if 64-bit integer operations are permitted in the current mode.
@@ -230,15 +239,17 @@ impl Cpu {
     /// Raise an address-error / TLB exception for `va`.
     pub(crate) fn raise_tlb(&mut self, err: TErr, va: u64, write: bool, pc: u64, bd: bool) {
         self.cp0[BADVADDR] = va;
-        if err == TErr::AddrErr {
-            self.exception(if write { EXC_ADES } else { EXC_ADEL }, pc, bd, 0, 0x180);
-            return;
-        }
+        // Context, XContext and EntryHi.VPN2/R latch the faulting address on
+        // address errors as well as on TLB exceptions.
         self.cp0[CONTEXT] = (self.cp0[CONTEXT] & 0xFFFF_FFFF_FF80_0000) | ((va >> 9) & 0x7F_FFF0);
         self.cp0[XCONTEXT] = (self.cp0[XCONTEXT] & 0xFFFF_FFFE_0000_0000)
             | ((va >> 62) << 31)
             | ((va >> 9) & 0x7FFF_FFF0);
         self.cp0[ENTRYHI] = (va & VPN2_64) | (self.cp0[ENTRYHI] & 0xFF);
+        if err == TErr::AddrErr {
+            self.exception(if write { EXC_ADES } else { EXC_ADEL }, pc, bd, 0, 0x180);
+            return;
+        }
         let code = match err {
             TErr::Modified => 1,
             _ => {
@@ -369,7 +380,11 @@ impl Cpu {
                 0x06 => self.tlbw(self.cp0[RANDOM] as usize & 31),
                 0x08 => self.tlbp(),
                 0x18 => self.eret(),
-                _ => self.exc(EXC_RI, pc, bd),
+                // The VR4300 does not raise a Reserved Instruction exception
+                // for undefined COP0 function codes: they execute as no-ops
+                // (software such as n64-systemtest relies on this to probe
+                // for emulator extensions).
+                _ => {}
             },
             _ => self.exc(EXC_RI, pc, bd),
         }
@@ -391,10 +406,10 @@ impl Cpu {
     fn tlbp(&mut self) {
         let hi = self.cp0[ENTRYHI];
         let asid = hi & 0xFF;
-        let is64 = self.cp0[STATUS] & 0x80 != 0;
-        match (0..32).find(|&i| self.tlb[i].matches(hi, asid, is64)) {
+        // TLBP always compares the region bits (R) as well.
+        match (0..32).find(|&i| self.tlb[i].matches(hi, asid, true)) {
             Some(i) => self.cp0[INDEX] = i as u64,
-            None => self.cp0[INDEX] = 0x8000_0000 | (self.cp0[INDEX] & 0x3F),
+            None => self.cp0[INDEX] = 0x8000_0000,
         }
     }
 

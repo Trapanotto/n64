@@ -358,7 +358,12 @@ impl Rdp {
                     self.current = self.start;
                     self.status &= !STATUS_START_VALID;
                 }
-                self.status |= STATUS_END_VALID;
+                // Writing END starts (or extends) a transfer: the pipeline
+                // counts as busy with its clock running until SYNC_FULL, even
+                // if the buffer is empty. Commands are consumed synchronously
+                // by `run`, so there is never a second buffer waiting
+                // (END_VALID stays clear).
+                self.status |= STATUS_START_GCLK | STATUS_PIPE_BUSY;
             }
             DPC_STATUS => self.write_status(value),
             _ => {}

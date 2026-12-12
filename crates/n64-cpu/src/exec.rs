@@ -11,6 +11,19 @@ const DIV_CYCLES: u32 = 37;
 const DDIV_CYCLES: u32 = 69;
 
 impl Cpu {
+    /// Link address of JAL/JALR/BxxAL: the PC of the instruction following
+    /// the link instruction in the pipeline (normally its delay slot), + 4.
+    /// For a link instruction that itself sits in a delay slot this is the
+    /// outer jump's target + 4.
+    #[inline]
+    fn link(&self, pc: u64) -> u64 {
+        if self.icrf.valid {
+            self.icrf.pc.wrapping_add(4)
+        } else {
+            pc.wrapping_add(8)
+        }
+    }
+
     #[inline]
     pub(crate) fn branch(&mut self, taken: bool, target: u64) {
         self.icrf.bd = true;
@@ -53,7 +66,7 @@ impl Cpu {
             }
             0x03 => {
                 let t = (pc.wrapping_add(4) & !0x0FFF_FFFF) | ((inst as u64 & 0x03FF_FFFF) << 2);
-                self.wgpr(31, pc.wrapping_add(8));
+                self.wgpr(31, self.link(pc));
                 self.branch(true, t);
             }
             0x04 => self.branch(a == b, target),
@@ -74,7 +87,8 @@ impl Cpu {
             0x10 => self.cop0(inst, pc, bd),
             0x11 => self.cop1(inst, pc, bd),
             0x12 => self.cop2(inst, pc, bd),
-            0x13 => self.cop_unusable_or_ri(3, pc, bd),
+            // COP3 does not exist: always RI, without the coprocessor index.
+            0x13 => self.exc(EXC_RI, pc, bd),
             0x14 => self.branch_likely(a == b, target),
             0x15 => self.branch_likely(a != b, target),
             0x16 => self.branch_likely((a as i64) <= 0, target),
@@ -171,7 +185,9 @@ impl Cpu {
         if !self.cu(n) {
             self.exception(EXC_CPU, pc, bd, n, 0x180);
         } else {
-            self.exc(EXC_RI, pc, bd);
+            // Undefined instructions of a usable coprocessor raise RI with
+            // Cause.CE still set to the coprocessor index.
+            self.exception(EXC_RI, pc, bd, n, 0x180);
         }
     }
 
@@ -187,7 +203,7 @@ impl Cpu {
             1 => self.wgpr(rt, self.cop2_latch),
             2 => self.wgpr(rt, sext32(self.cop2_latch)),
             4..=6 => self.cop2_latch = self.gpr[rt],
-            _ => self.exc(EXC_RI, pc, bd),
+            _ => self.exception(EXC_RI, pc, bd, 2, 0x180),
         }
     }
 
@@ -209,19 +225,19 @@ impl Cpu {
             0x0C => self.trap(a == imm, pc, bd),
             0x0E => self.trap(a != imm, pc, bd),
             0x10 => {
-                self.wgpr(31, pc.wrapping_add(8));
+                self.wgpr(31, self.link(pc));
                 self.branch(neg, target)
             }
             0x11 => {
-                self.wgpr(31, pc.wrapping_add(8));
+                self.wgpr(31, self.link(pc));
                 self.branch(!neg, target)
             }
             0x12 => {
-                self.wgpr(31, pc.wrapping_add(8));
+                self.wgpr(31, self.link(pc));
                 self.branch_likely(neg, target)
             }
             0x13 => {
-                self.wgpr(31, pc.wrapping_add(8));
+                self.wgpr(31, self.link(pc));
                 self.branch_likely(!neg, target)
             }
             _ => self.exc(EXC_RI, pc, bd),
@@ -259,7 +275,7 @@ impl Cpu {
             0x07 => self.wgpr(rd, sext32(((b as i64) >> (a & 31)) as u64)),
             0x08 => self.branch(true, a),
             0x09 => {
-                self.wgpr(rd, pc.wrapping_add(8));
+                self.wgpr(rd, self.link(pc));
                 self.branch(true, a)
             }
             0x0C => self.exc(EXC_SYS, pc, bd),

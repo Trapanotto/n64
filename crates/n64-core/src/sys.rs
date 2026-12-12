@@ -86,9 +86,12 @@ fn put32(b: &mut [u8], i: usize, v: u32) {
 }
 
 /// Regions that behave like plain memory (sub-word accesses are real byte
-/// accesses, 64-bit accesses cover both words) as opposed to 32-bit registers.
+/// accesses, 64-bit accesses cover both words) as opposed to 32-bit RCP bus
+/// targets. SP DMEM/IMEM and PIF RAM sit on the 32-bit RCP bus: 8/16-bit
+/// stores write the whole word (the store data in its byte lane, zeroes
+/// elsewhere) and 64-bit stores only write the upper word.
 fn mem_like(a: u32) -> bool {
-    matches!(a, 0x0400_0000..=0x0403_FFFF | 0x0800_0000..=0x0FFF_FFFF | 0x13FF_0020..=0x13FF_FFFF | 0x1FC0_07C0..=0x1FC0_07FF)
+    matches!(a, 0x0800_0000..=0x0FFF_FFFF | 0x13FF_0020..=0x13FF_FFFF)
 }
 
 impl System {
@@ -227,9 +230,8 @@ impl System {
         if (ISV_BASE..ISV_BASE + 0x1_0000).contains(&a) {
             return be32(&self.isv, (a & 0xFFFC) as usize);
         }
-        if self.pi.latched {
-            self.pi.latched = false;
-            return self.pi.latch;
+        if let Some(v) = self.pi_bus_take_latch() {
+            return v;
         }
         let off = (a - 0x1000_0000) as usize;
         if off + 4 <= self.cart.rom.len() {
@@ -241,7 +243,11 @@ impl System {
 
     fn write_slow(&mut self, a: u32, v: u32) {
         match a >> 20 {
-            0x3F => self.rdram_regs[((a >> 2) & 0xF) as usize] = v,
+            0x3F => {
+                // RDRAM register writes go over the same bus and also end repeat mode.
+                self.mi.init_mode = false;
+                self.rdram_regs[((a >> 2) & 0xF) as usize] = v;
+            }
             0x40 => match (a >> 16) & 0xF {
                 0..=3 => {
                     let o = (a & 0x1FFF) as usize;
@@ -287,6 +293,24 @@ impl System {
         }
     }
 
+    /// MI repeat mode: a CPU write to RDRAM is repeated over MI_MODE's
+    /// init length + 1 bytes, starting at the written byte and ending
+    /// relative to the 8-byte aligned address, wrapping within 2 KiB.
+    /// `pat` is the 64-bit data bus value (byte i of a doubleword = byte
+    /// `i` of `pat`, big-endian). Ends repeat mode.
+    #[cold]
+    fn rdram_repeat_write(&mut self, a: u32, pat: u64) {
+        self.mi.init_mode = false;
+        let base = a & !7;
+        let end = base + self.mi.init_len + 1;
+        for b in a..end {
+            let addr = ((base & !0x7FF) | (b & 0x7FF)) as usize;
+            if let Some(d) = self.rdram.get_mut(addr) {
+                *d = (pat >> (56 - 8 * (b & 7))) as u8;
+            }
+        }
+    }
+
     fn cart_write32(&mut self, a: u32, v: u32) {
         if (ISV_BASE..ISV_BASE + 0x1_0000).contains(&a) {
             let o = (a & 0xFFFC) as usize;
@@ -300,8 +324,19 @@ impl System {
             return;
         }
         // PI write quirk: the written value is returned by the next ROM read.
-        self.pi.latch = v;
-        self.pi.latched = true;
+        self.pi_bus_write(v);
+    }
+}
+
+/// 8/16-bit CPU reads from cartridge ROM space can only reach the first
+/// half of every 32-bit word: an access to the second half returns the
+/// data 2 bytes further (the first half of the next word).
+#[inline]
+fn pi_subword_addr(a: u32) -> u32 {
+    if (0x1000_0000..0x1FC0_0000).contains(&a) && !(ISV_BASE..ISV_BASE + 0x1_0000).contains(&a) && a & 2 != 0 {
+        a + 2
+    } else {
+        a
     }
 }
 
@@ -311,6 +346,7 @@ impl Bus for System {
         if (a as usize) < RDRAM_SIZE {
             return self.rdram[a as usize];
         }
+        let a = pi_subword_addr(a);
         (self.read_slow(a & !3) >> (24 - 8 * (a & 3))) as u8
     }
 
@@ -320,6 +356,7 @@ impl Bus for System {
             let i = a as usize;
             return u16::from_be_bytes([self.rdram[i], self.rdram[i + 1]]);
         }
+        let a = pi_subword_addr(a);
         (self.read_slow(a & !3) >> (16 - 8 * (a & 2))) as u16
     }
 
@@ -346,6 +383,10 @@ impl Bus for System {
     #[inline]
     fn write_u8(&mut self, a: u32, v: u8) {
         if (a as usize) < RDRAM_SIZE {
+            if self.mi.init_mode {
+                let w = (v as u32) << (24 - 8 * (a & 3));
+                return self.rdram_repeat_write(a, (w as u64) << 32 | w as u64);
+            }
             self.rdram[a as usize] = v;
             return;
         }
@@ -361,6 +402,10 @@ impl Bus for System {
     #[inline]
     fn write_u16(&mut self, a: u32, v: u16) {
         if (a as usize) < RDRAM_SIZE {
+            if self.mi.init_mode {
+                let w = (v as u32) << (16 - 8 * (a & 2));
+                return self.rdram_repeat_write(a, (w as u64) << 32 | w as u64);
+            }
             let i = a as usize;
             self.rdram[i..i + 2].copy_from_slice(&v.to_be_bytes());
             return;
@@ -377,6 +422,9 @@ impl Bus for System {
     #[inline]
     fn write_u32(&mut self, a: u32, v: u32) {
         if (a as usize) < RDRAM_SIZE {
+            if self.mi.init_mode {
+                return self.rdram_repeat_write(a, (v as u64) << 32 | v as u64);
+            }
             put32(&mut self.rdram, a as usize, v);
             return;
         }
@@ -386,6 +434,9 @@ impl Bus for System {
     #[inline]
     fn write_u64(&mut self, a: u32, v: u64) {
         if (a as usize) < RDRAM_SIZE {
+            if self.mi.init_mode {
+                return self.rdram_repeat_write(a, v);
+            }
             let i = a as usize;
             self.rdram[i..i + 8].copy_from_slice(&v.to_be_bytes());
             return;

@@ -483,6 +483,26 @@ fn trap_break_ri_exceptions() {
 }
 
 #[test]
+fn address_error_updates_context() {
+    let mut m = M::new(&[lui(1, 0x8040), lw(2, 1, 1)]);
+    m.run(100);
+    assert_eq!(m.exc_code(), 4);
+    assert_eq!(m.cpu.cp0_reg(BADVADDR), 0xFFFF_FFFF_8040_0001);
+    assert_eq!(m.cpu.cp0_reg(CONTEXT) & 0x7F_FFF0, 0x40_2000);
+    assert_eq!(m.cpu.cp0_reg(XCONTEXT) & 0x7FFF_FFF0, 0x7FC0_2000);
+}
+
+#[test]
+fn undefined_cop0_function_is_nop() {
+    // COP0 CO with function 0x20 (undefined): no exception, rd/rt untouched.
+    let mut m = M::new(&[ori(8, 0, 0x1234), 0x4280_0060, ori(9, 0, 1)]);
+    m.run(100);
+    assert_eq!(m.cpu.cp0_reg(STATUS) & 2, 0, "no exception taken");
+    assert_eq!(m.r(8), 0x1234);
+    assert_eq!(m.r(9), 1);
+}
+
+#[test]
 fn external_interrupt() {
     let mut m = M::new(&[]);
     m.load(0x180, &[ori(5, 0, 0x55), HALT[0], NOP]);
@@ -633,14 +653,16 @@ fn unaligned_loads_and_stores() {
         sdl(4, 3, 12),
         sdr(4, 10, 12),
         lwr(5, 1, 10), // partial: only 2 bytes replaced
+        lwr(6, 1, 10), // partial: upper 32 bits preserved
     ]);
+    m.cpu.set_gpr(6, 0xBEEF_0000_1234_5678);
     m.load(0x800, &[0x0011_2233, 0x4455_6677, 0x8899_AABB, 0xCCDD_EEFF]);
     m.cpu.set_gpr(2, 0xDEAD_BEEF);
     m.cpu.set_gpr(4, 0x0102_0304_0506_0708);
     m.cpu.set_gpr(5, 0x1234_5678);
-    m.cpu.set_gpr(10, KSEG0 + 0x800);
-    m.cpu.set_gpr(11, KSEG0 + 0x900);
-    m.cpu.set_gpr(12, KSEG0 + 0xA00);
+    m.cpu.set_gpr(10, KSEG1 + 0x800);
+    m.cpu.set_gpr(11, KSEG1 + 0x900);
+    m.cpu.set_gpr(12, KSEG1 + 0xA00);
     m.run(500);
     assert_eq!(m.r(1), 0x1122_3344);
     assert_eq!(m.w32(0x900), 0x00DE_ADBE);
@@ -650,13 +672,49 @@ fn unaligned_loads_and_stores() {
     assert_eq!(m.w32(0xA04), 0x0203_0405);
     assert_eq!(m.w32(0xA08), 0x0607_0800);
     assert_eq!(m.r(5), 0x1234_0011);
+    assert_eq!(m.r(6), 0xBEEF_0000_1234_0011);
+}
+
+#[test]
+fn link_in_delay_slot_of_jump_uses_jump_target() {
+    // j +3 words ; jal in its delay slot -> ra = J target + 4.
+    let j = (0x02 << 26) | (((KSEG0 + CODE as u64 + 16) >> 2) as u32 & 0x03FF_FFFF);
+    let jal = (0x03 << 26) | (((KSEG0 + CODE as u64 + 0x40) >> 2) as u32 & 0x03FF_FFFF);
+    let mut m = M::new(&[j, jal, NOP, NOP, NOP]);
+    m.run(1000);
+    assert_eq!(m.r(31), pc_of(4) + 4);
+}
+
+#[test]
+fn tlb_pagemask_pairs_and_entrylo_width() {
+    let mut m = M::new(&[ori(1, 0, 0x2000), mtc0(1, PAGEMASK as u32), lui(2, 0x3FFF), ori(2, 2, 0xFFFF),
+        mtc0(2, ENTRYLO0 as u32), mtc0(0, INDEX as u32), TLBWI, TLBR, mfc0(3, PAGEMASK as u32), mfc0(4, ENTRYLO0 as u32)]);
+    m.run(1000);
+    assert_eq!(m.r(3), 0);
+    assert_eq!(m.r(4), 0x03FF_FFFE);
+    let mut m = M::new(&[lui(1, 0x0001), mtc0(1, PAGEMASK as u32), mtc0(0, INDEX as u32), TLBWI, TLBR, mfc0(3, PAGEMASK as u32)]);
+    m.run(1000);
+    assert_eq!(m.r(3), 0x1_8000);
+}
+
+#[test]
+fn cop2_ri_sets_ce_and_cop3_is_ri() {
+    let mut m = M::new(&[0x48E0_0000]); // DCTC2 with CU2 set
+    m.cpu.set_cp0_reg(STATUS, 0x7400_0000);
+    m.run(100);
+    assert_eq!(m.exc_code(), 10);
+    assert_eq!((m.cpu.cp0_reg(CAUSE) >> 28) & 3, 2);
+    let mut m = M::new(&[0x4C02_3000]); // MFC3 with CU3 clear
+    m.run(100);
+    assert_eq!(m.exc_code(), 10);
+    assert_eq!((m.cpu.cp0_reg(CAUSE) >> 28) & 3, 0);
 }
 
 #[test]
 fn ll_sc() {
     let mut m = M::new(&[sc(1, 0, 10), ll(2, 0, 10), addiu(2, 2, 1), sc(2, 0, 10)]);
     m.cpu.set_gpr(1, 77);
-    m.cpu.set_gpr(10, KSEG0 + 0x800);
+    m.cpu.set_gpr(10, KSEG1 + 0x800);
     m.bus.write_u32(0x800, 41);
     m.run(300);
     assert_eq!(m.r(1), 0, "sc without ll fails");
@@ -967,7 +1025,7 @@ fn fpu_exception_trap() {
     // Denormal operand -> FPE with cause E, destination untouched.
     let mut m = M::new(&[lwc1(0, 0, 10), mtc1(0, 1), fop(S, 1, 0, 2, 0)]);
     m.bus.write_u32(0x800, 1); // denormal
-    m.cpu.set_gpr(10, KSEG0 + 0x800);
+    m.cpu.set_gpr(10, KSEG1 + 0x800);
     m.cpu.set_fpr(2, 0x1234);
     m.run(300);
     assert_eq!(m.exc_code(), 15);
@@ -1004,4 +1062,101 @@ fn fpu_latency() {
     assert_eq!(op_timing(fop(S, 0, 0, 2, 0)) - base, 2); // add.s 3
     assert_eq!(op_timing(fop(D, 0, 0, 2, 2)) - base, 7); // mul.d 8
     assert_eq!(op_timing(fop(D, 0, 0, 2, 4)) - base, 57); // sqrt.d 58
+}
+
+#[test]
+fn fpu_half_mode_operand_and_destination_registers() {
+    // FR=0: sources ignore the low index bit, fd is used as-is and gets the
+    // whole zero-extended 64-bit result.
+    let mut m = M::new(&[fop(S, 2, 1, 3, 0), fop(S, 2, 0, 5, 6), fop(S, 3, 0, 7, 0)]); // add.s f3 = f1 + f2 ; mov.s f5 = f0 ; add.s f7 = f0 + f3 (ft index used as-is)
+    m.cpu.set_cp0_reg(STATUS, 0x3000_0000);
+    m.cpu.set_fpr(0, 0x1234_5678_0000_0000 | 1.5f32.to_bits() as u64);
+    m.cpu.set_fpr(2, 0xDEAD_BEEF_0000_0000 | 2.0f32.to_bits() as u64);
+    m.run(1000);
+    assert_eq!(m.cpu.fpr(3), 3.5f32.to_bits() as u64);
+    assert_eq!(m.cpu.fpr(2) >> 32, 0xDEAD_BEEF);
+    assert_eq!(m.cpu.fpr(5), 0x1234_5678_0000_0000 | 1.5f32.to_bits() as u64);
+    assert_eq!(m.cpu.fpr(7), 5.0f32.to_bits() as u64);
+}
+
+fn cache(op: u32, off: i32, base: u32) -> u32 {
+    it(0x2F, base, op, off)
+}
+
+#[test]
+fn dcache_is_write_back_and_holds_stale_data() {
+    let mut m = M::new(&[
+        lw(1, 0, 10),       // fill line from RAM (0x11111111)
+        sw(4, 4, 10),       // cached store: RAM untouched
+        lw(5, 4, 12),       // uncached read sees old RAM
+        cache(0x19, 0, 10), // hit writeback (D)
+        lw(6, 4, 12),       // now RAM has it
+        sw(3, 0, 12),       // uncached store of 0x22222222 behind the cache's back
+        lw(2, 0, 10),       // still the stale cached value
+        cache(0x11, 0, 10), // hit invalidate (D)
+        lw(7, 0, 10),       // refetch: sees RAM (0x22222222)
+    ]);
+    m.load(0x800, &[0x1111_1111, 0x3333_3333]);
+    m.cpu.set_gpr(3, 0x2222_2222);
+    m.cpu.set_gpr(4, 0x4444_4444);
+    m.cpu.set_gpr(10, KSEG0 + 0x800);
+    m.cpu.set_gpr(12, KSEG1 + 0x800);
+    m.run(2000);
+    assert_eq!(m.r(1), 0x1111_1111);
+    assert_eq!(m.r(2), 0x1111_1111);
+    assert_eq!(m.r(5), 0x3333_3333);
+    assert_eq!(m.r(6), 0x4444_4444);
+    assert_eq!(m.r(7), 0x2222_2222);
+}
+
+#[test]
+fn icache_holds_stale_code_until_invalidated() {
+    // Run a cached subroutine at 0x2000 (ori r1, r0, 1), patch it via an
+    // uncached store, call it again (stale), invalidate, call again.
+    let sub = KSEG0 + 0x2000;
+    let jal_sub = (0x03 << 26) | ((sub >> 2) as u32 & 0x03FF_FFFF);
+    let mut m = M::new(&[
+        jal_sub, NOP, addu(5, 1, 0),
+        sw(3, 0, 12),
+        jal_sub, NOP, addu(6, 1, 0),
+        cache(0x10, 0, 10), // hit invalidate (I)
+        jal_sub, NOP, addu(7, 1, 0),
+    ]);
+    m.load(0x2000, &[jr(31), ori(1, 0, 1)]);
+    m.cpu.set_gpr(3, ori(1, 0, 2) as u64);
+    m.cpu.set_gpr(10, sub);
+    m.cpu.set_gpr(12, KSEG1 + 0x2004);
+    m.run(3000);
+    assert_eq!(m.r(5), 1);
+    assert_eq!(m.r(6), 1, "stale I-cache line");
+    assert_eq!(m.r(7), 2);
+}
+
+#[test]
+fn reverse_endian_user_mode_fetch_and_data() {
+    let lb = |rt: u32, off: i32, base: u32| it(0x20, base, rt, off);
+    let mut m = M::new(&[
+        ori(1, 0, 0x117), // PFN 4 (0x4000), uncached, D, V, G
+        mtc0(1, ENTRYLO0 as u32),
+        ori(1, 0, 1),
+        mtc0(1, ENTRYLO1 as u32),
+        mtc0(0, ENTRYHI as u32),
+        mtc0(0, PAGEMASK as u32),
+        mtc0(0, INDEX as u32),
+        TLBWI,
+        mtc0(0, EPC as u32),
+        lui(2, 0x0200), // RE
+        ori(1, 2, 0x12), // user mode, EXL
+        mtc0(1, STATUS as u32),
+        NOP,
+        NOP,
+        ERET,
+    ]);
+    // User program at va 0: lb r3,0x100 ; lw r4,0x100 ; b . ; nop -- stored
+    // with each pair of words swapped, as fetched in reverse-endian mode.
+    m.load(0x4000, &[lw(4, 0x100, 0), lb(3, 0x100, 0), NOP, HALT[0]]);
+    m.load(0x4100, &[0x1122_3344, 0x5566_7788]);
+    m.run(2000);
+    assert_eq!(m.r(3), 0xFFFF_FFFF_FFFF_FF88);
+    assert_eq!(m.r(4), 0x5566_7788);
 }

@@ -865,6 +865,14 @@ fn vsar_vmov_and_reserved() {
     vexec(&mut rsp, &mut h, &[vop(0x16, 9, 2, 2, 0)]);
     assert_eq!(v(&rsp, 9), splat(0));
     assert_eq!(rsp.vu().acc_l, [20, 22, 24, 26, 28, 30, 32, 34]);
+    // VEXTT..VINSN (0x38..0x3E) behave the same way
+    for op in 0x38..=0x3E {
+        set_v(&mut rsp, 9, splat(0x1234));
+        rsp.vu_mut().acc_l = splat(0);
+        vexec(&mut rsp, &mut h, &[vop(op, 9, 2, 2, 0)]);
+        assert_eq!(v(&rsp, 9), splat(0), "op {op:#x}");
+        assert_eq!(rsp.vu().acc_l, [20, 22, 24, 26, 28, 30, 32, 34]);
+    }
     // VNOP / VNULL change nothing
     set_v(&mut rsp, 9, splat(0x1234));
     vexec(&mut rsp, &mut h, &[vop(0x37, 9, 2, 2, 0), vop(0x3F, 9, 2, 2, 0)]);

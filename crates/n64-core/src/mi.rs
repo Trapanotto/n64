@@ -9,8 +9,9 @@ pub struct Mi {
     /// Set whenever something happened that needs the machine to re-evaluate
     /// IRQ lines / events / pending RDP work (checked once per CPU cycle).
     pub dirty: bool,
-    init_len: u32,
-    init_mode: bool,
+    pub(crate) init_len: u32,
+    /// Repeat ("init") mode: the next RDRAM write is repeated over init_len + 1 bytes.
+    pub(crate) init_mode: bool,
     ebus: bool,
     rdram_reg_mode: bool,
 }

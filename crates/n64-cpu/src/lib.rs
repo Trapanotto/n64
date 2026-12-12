@@ -23,8 +23,7 @@
 //! [`Cpu::stall`] requests) freeze the whole pipeline for N cycles while CP0
 //! Count keeps running (it increments every 2nd PClock).
 //!
-//! Caches are modelled for *timing only* (tags, valid and dirty bits — data
-//! always goes straight to the bus). See `cache.rs`.
+//! The I- and D-caches hold real data (write-back D-cache). See `cache.rs`.
 
 use n64_common::Bus;
 
@@ -119,6 +118,10 @@ pub struct Cpu {
     pub(crate) tlb_last: [usize; 2],
     pub(crate) itag: [u32; 512],
     pub(crate) dtag: [u32; 512],
+    /// I-cache contents (512 lines × 8 words).
+    pub(crate) idata: Box<[u32]>,
+    /// D-cache contents (512 lines × 16 bytes, big-endian).
+    pub(crate) ddata: Box<[u8]>,
     /// Next fetch address (IC stage PC).
     pub(crate) pc: u64,
     pub(crate) icrf: IcRf,
@@ -152,6 +155,8 @@ impl Cpu {
             tlb_last: [0; 2],
             itag: [0; 512],
             dtag: [0; 512],
+            idata: vec![0; cache::ICACHE_WORDS].into_boxed_slice(),
+            ddata: vec![0; cache::DCACHE_BYTES].into_boxed_slice(),
             pc: 0,
             icrf: IcRf::default(),
             rfex: RfEx::default(),
@@ -266,7 +271,9 @@ impl Cpu {
         } else {
             match self.translate(pc, false, 0) {
                 Ok((pa, c)) => {
-                    l.paddr = pa;
+                    // Reverse endian: instructions are fetched from the other
+                    // half of each doubleword.
+                    l.paddr = if self.reverse_endian() { pa ^ 4 } else { pa };
                     l.cached = c;
                 }
                 Err(e) => l.fault = e as u8,
@@ -279,10 +286,7 @@ impl Cpu {
     fn rf_stage<B: Bus>(&mut self, bus: &mut B, l: IcRf) {
         let mut out = RfEx { valid: true, bd: l.bd, fault: l.fault, inst: 0, pc: l.pc };
         if l.fault == FAULT_NONE {
-            if l.cached {
-                self.icache_fetch(l.paddr, l.pc);
-            }
-            out.inst = bus.read_u32(l.paddr);
+            out.inst = if l.cached { self.icache_fetch(bus, l.paddr, l.pc) } else { bus.read_u32(l.paddr) };
         }
         self.rfex = out;
     }

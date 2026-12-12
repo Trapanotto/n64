@@ -1,18 +1,17 @@
-//! Timing-only cache model.
+//! Instruction and data caches.
 //!
 //! The 16 KiB instruction cache (512 × 32-byte lines) and 8 KiB data cache
 //! (512 × 16-byte lines) are direct-mapped, virtually indexed and physically
-//! tagged. Only the tags / valid / dirty bits are modelled: they decide the
-//! miss penalties (and the CACHE instruction manipulates them), but data is
-//! always read from / written to the bus directly. Software that relies on
-//! *stale* cache contents (incoherent DMA without writeback/invalidate) will
-//! therefore see coherent memory.
+//! tagged. Both hold real data: cached instruction fetches are served from
+//! the I-cache, and the D-cache is write-back / write-allocate, so software
+//! that skips writeback/invalidate around DMA or self-modifying code sees
+//! stale data exactly as on hardware.
 //!
-//! TODO: model cache data (write-back D-cache contents, I-cache contents) for
-//! exact coherency behaviour.
+//! Tag format (`itag` / `dtag`): physical address bits 31:12 | DIRTY | VALID.
 
 use crate::cp0::TAGLO;
 use crate::Cpu;
+use n64_common::Bus;
 
 /// PClocks charged for an instruction-cache line fill (8 words from RDRAM).
 pub const ICACHE_FILL_PENALTY: u32 = 48;
@@ -24,48 +23,90 @@ pub const DCACHE_WRITEBACK_PENALTY: u32 = 40;
 const VALID: u32 = 1;
 const DIRTY: u32 = 2;
 
+pub(crate) const ICACHE_WORDS: usize = 512 * 8;
+pub(crate) const DCACHE_BYTES: usize = 512 * 16;
+
+#[inline]
+fn tag_hit(line: u32, p: u32) -> bool {
+    line & VALID != 0 && line & !0xFFF == p & !0xFFF
+}
+
 impl Cpu {
+    /// Cached instruction fetch: returns the instruction word, filling the
+    /// line from the bus on a miss.
     #[inline]
-    pub(crate) fn icache_fetch(&mut self, paddr: u32, vaddr: u64) {
+    pub(crate) fn icache_fetch<B: Bus>(&mut self, bus: &mut B, paddr: u32, vaddr: u64) -> u32 {
         let idx = ((vaddr >> 5) & 511) as usize;
-        let tag = (paddr & !0xFFF) | VALID;
-        if self.itag[idx] != tag {
-            self.itag[idx] = tag;
+        if !tag_hit(self.itag[idx], paddr) {
+            self.icache_fill(bus, idx, paddr);
             self.stall += ICACHE_FILL_PENALTY;
         }
+        self.idata[idx * 8 + ((paddr >> 2) & 7) as usize]
     }
 
+    fn icache_fill<B: Bus>(&mut self, bus: &mut B, idx: usize, paddr: u32) {
+        let base = paddr & !31;
+        for i in 0..8 {
+            self.idata[idx * 8 + i] = bus.read_u32(base + 4 * i as u32);
+        }
+        self.itag[idx] = (paddr & !0xFFF) | VALID;
+    }
+
+    /// Physical address of the line currently held in a D-cache slot.
     #[inline]
-    pub(crate) fn dcache_access(&mut self, paddr: u32, vaddr: u64, write: bool) {
+    fn dline_paddr(&self, idx: usize) -> u32 {
+        (self.dtag[idx] & !0xFFF) | ((idx as u32) << 4 & 0xFF0)
+    }
+
+    fn dcache_writeback<B: Bus>(&mut self, bus: &mut B, idx: usize) {
+        let base = self.dline_paddr(idx);
+        for i in 0..4 {
+            let o = idx * 16 + i * 4;
+            let w = u32::from_be_bytes([self.ddata[o], self.ddata[o + 1], self.ddata[o + 2], self.ddata[o + 3]]);
+            bus.write_u32(base + 4 * i as u32, w);
+        }
+        self.dtag[idx] &= !DIRTY;
+    }
+
+    /// Make the line for (`paddr`, `vaddr`) resident (writing back a dirty
+    /// victim and filling from the bus on a miss). Returns the byte offset of
+    /// `paddr` in `ddata`.
+    #[inline]
+    pub(crate) fn dcache_line<B: Bus>(&mut self, bus: &mut B, paddr: u32, vaddr: u64, write: bool) -> usize {
         let idx = ((vaddr >> 4) & 511) as usize;
-        let mut line = self.dtag[idx];
-        let tag = paddr & !0xFFF;
-        if line & VALID == 0 || line & !0xFFF != tag {
+        let line = self.dtag[idx];
+        if !tag_hit(line, paddr) {
             if line & (VALID | DIRTY) == VALID | DIRTY {
+                self.dcache_writeback(bus, idx);
                 self.stall += DCACHE_WRITEBACK_PENALTY;
             }
+            let base = paddr & !15;
+            for i in 0..4 {
+                let w = bus.read_u32(base + 4 * i as u32);
+                self.ddata[idx * 16 + i * 4..idx * 16 + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+            }
+            self.dtag[idx] = (paddr & !0xFFF) | VALID;
             self.stall += DCACHE_FILL_PENALTY;
-            line = tag | VALID;
         }
         if write {
-            line |= DIRTY;
+            self.dtag[idx] |= DIRTY;
         }
-        self.dtag[idx] = line;
+        idx * 16 + (paddr & 15) as usize
     }
 
     /// CACHE instruction. `pa` is the translated address for Hit ops.
-    pub(crate) fn cache_maintenance(&mut self, opc: u32, va: u64, pa: Option<u32>) {
+    pub(crate) fn cache_maintenance<B: Bus>(&mut self, bus: &mut B, opc: u32, va: u64, pa: Option<u32>) {
         let which = opc & 3;
         let kind = opc >> 2;
         if which == 0 {
             let idx = ((va >> 5) & 511) as usize;
             let line = self.itag[idx];
-            let hit = |p: u32| line & VALID != 0 && line & !0xFFF == p & !0xFFF;
+            let hit = |p: u32| tag_hit(line, p);
             match kind {
                 0 => self.itag[idx] &= !VALID,
                 1 => {
-                    // Index Load Tag: PTagLo (27:8) <- tag, PState (7:6).
-                    let st = if line & VALID != 0 { 0xC0 } else { 0 };
+                    // Index Load Tag: PTagLo (27:8) <- tag, PState (7:6) = valid ? 10 : 00.
+                    let st = if line & VALID != 0 { 0x80 } else { 0 };
                     self.cp0[TAGLO] = (((line >> 12) << 8) | st) as u64;
                 }
                 2 => {
@@ -82,8 +123,19 @@ impl Cpu {
                 }
                 5 => {
                     if let Some(p) = pa {
-                        self.itag[idx] = (p & !0xFFF) | VALID;
+                        self.icache_fill(bus, idx, p);
                         self.stall += ICACHE_FILL_PENALTY;
+                    }
+                }
+                6 => {
+                    // Hit Write Back: store the line's contents to memory.
+                    if let Some(p) = pa {
+                        if hit(p) {
+                            let base = (line & !0xFFF) | ((idx as u32) << 5 & 0xFE0);
+                            for i in 0..8 {
+                                bus.write_u32(base + 4 * i as u32, self.idata[idx * 8 + i]);
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -92,13 +144,14 @@ impl Cpu {
             let idx = ((va >> 4) & 511) as usize;
             let line = self.dtag[idx];
             let dirty = line & (VALID | DIRTY) == VALID | DIRTY;
-            let hit = |p: u32| line & VALID != 0 && line & !0xFFF == p & !0xFFF;
+            let hit = |p: u32| tag_hit(line, p);
             match kind {
                 0 => {
                     if dirty {
+                        self.dcache_writeback(bus, idx);
                         self.stall += DCACHE_WRITEBACK_PENALTY;
                     }
-                    self.dtag[idx] = line & !(VALID | DIRTY);
+                    self.dtag[idx] &= !(VALID | DIRTY);
                 }
                 1 => {
                     let mut st = 0;
@@ -122,8 +175,10 @@ impl Cpu {
                     self.dtag[idx] = (((t >> 8) & 0xF_FFFF) << 12) | v;
                 }
                 3 => {
+                    // Create Dirty Exclusive: claim the line without a fill.
                     if let Some(p) = pa {
                         if dirty && !hit(p) {
+                            self.dcache_writeback(bus, idx);
                             self.stall += DCACHE_WRITEBACK_PENALTY;
                         }
                         self.dtag[idx] = (p & !0xFFF) | VALID | DIRTY;
@@ -132,7 +187,7 @@ impl Cpu {
                 4 => {
                     if let Some(p) = pa {
                         if hit(p) {
-                            self.dtag[idx] = line & !(VALID | DIRTY);
+                            self.dtag[idx] &= !(VALID | DIRTY);
                         }
                     }
                 }
@@ -140,17 +195,18 @@ impl Cpu {
                     if let Some(p) = pa {
                         if hit(p) {
                             if dirty {
+                                self.dcache_writeback(bus, idx);
                                 self.stall += DCACHE_WRITEBACK_PENALTY;
                             }
-                            self.dtag[idx] = line & !(VALID | DIRTY);
+                            self.dtag[idx] &= !(VALID | DIRTY);
                         }
                     }
                 }
                 6 => {
                     if let Some(p) = pa {
                         if hit(p) && dirty {
+                            self.dcache_writeback(bus, idx);
                             self.stall += DCACHE_WRITEBACK_PENALTY;
-                            self.dtag[idx] = line & !DIRTY;
                         }
                     }
                 }

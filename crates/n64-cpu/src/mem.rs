@@ -38,13 +38,12 @@ pub(crate) mod op {
 }
 
 impl Cpu {
-    /// Data address check + translation + watch + D-cache timing.
+    /// Data address check + translation + watch. Returns (paddr, cached).
     #[inline]
-    fn daddr(&mut self, l: &ExDc, align: u64, write: bool) -> Option<u32> {
+    fn daddr(&mut self, l: &ExDc, align: u64, write: bool) -> Option<(u32, bool)> {
         let va = l.vaddr;
         if va & align != 0 {
-            self.cp0[BADVADDR] = va;
-            self.exc(if write { EXC_ADES } else { EXC_ADEL }, l.pc, l.bd);
+            self.raise_tlb(TErr::AddrErr, va, write, l.pc, l.bd);
             return None;
         }
         match self.translate(va, write, 1) {
@@ -59,10 +58,7 @@ impl Cpu {
                     self.exc(EXC_WATCH, l.pc, l.bd);
                     return None;
                 }
-                if cached {
-                    self.dcache_access(pa, va, write);
-                }
-                Some(pa)
+                Some((pa, cached))
             }
             Err(e) => {
                 self.raise_tlb(e, va, write, l.pc, l.bd);
@@ -73,35 +69,72 @@ impl Cpu {
 
     pub(crate) fn dc_stage<B: Bus>(&mut self, bus: &mut B, l: ExDc) {
         use op::*;
+        let align = match l.op {
+            CACHE => return self.cache_op(bus, &l),
+            LH | LHU | SH => 1,
+            LW | LWU | LL | LWC1 | SW | SWC1 | SC => 3,
+            LD | LLD | LDC1 | SD | SDC1 | SCD => 7,
+            _ => 0,
+        };
+        let write = l.op >= SB;
+        let Some((mut p, cached)) = self.daddr(&l, align, write) else { return };
+        let mut l = l;
+        if self.reverse_endian() {
+            // User-mode reverse endianness: the access is made at the address
+            // with its low bits flipped according to the access size
+            // (exceptions above still report the unmodified address).
+            let x = match l.op {
+                LB | LBU | SB => 7,
+                LH | LHU | SH => 6,
+                LW | LWU | LL | LWC1 | SW | SWC1 | SC => 4,
+                LD | LLD | LDC1 | SD | SDC1 | SCD => 0,
+                _ => 7, // LWL/LWR/LDL/LDR/SWL/SWR/SDL/SDR
+            };
+            p ^= x;
+            l.vaddr ^= x as u64;
+        }
+        if !cached {
+            return self.dc_exec(bus, l, p);
+        }
+        // Cached: run the access against the (now resident) D-cache line.
+        let off = self.dcache_line(bus, p, l.vaddr, write) & !15;
+        let mut dd = core::mem::take(&mut self.ddata);
+        self.dc_exec(&mut LineBus { line: &mut dd[off..off + 16] }, l, p);
+        self.ddata = dd;
+    }
+
+    /// Perform the memory operation `l` at physical address `p`.
+    fn dc_exec<M: Bus>(&mut self, bus: &mut M, l: ExDc, p: u32) {
+        use op::*;
         let va = l.vaddr;
         let rt = l.rt as usize;
         match l.op {
             LB => {
-                if let Some(p) = self.daddr(&l, 0, false) {
+                {
                     let v = bus.read_u8(p) as i8 as u64;
                     self.wgpr(rt, v);
                 }
             }
             LBU => {
-                if let Some(p) = self.daddr(&l, 0, false) {
+                {
                     let v = bus.read_u8(p) as u64;
                     self.wgpr(rt, v);
                 }
             }
             LH => {
-                if let Some(p) = self.daddr(&l, 1, false) {
+                {
                     let v = bus.read_u16(p) as i16 as u64;
                     self.wgpr(rt, v);
                 }
             }
             LHU => {
-                if let Some(p) = self.daddr(&l, 1, false) {
+                {
                     let v = bus.read_u16(p) as u64;
                     self.wgpr(rt, v);
                 }
             }
             LW | LL => {
-                if let Some(p) = self.daddr(&l, 3, false) {
+                {
                     let v = bus.read_u32(p) as i32 as u64;
                     self.wgpr(rt, v);
                     if l.op == LL {
@@ -111,13 +144,13 @@ impl Cpu {
                 }
             }
             LWU => {
-                if let Some(p) = self.daddr(&l, 3, false) {
+                {
                     let v = bus.read_u32(p) as u64;
                     self.wgpr(rt, v);
                 }
             }
             LD | LLD => {
-                if let Some(p) = self.daddr(&l, 7, false) {
+                {
                     let v = bus.read_u64(p);
                     self.wgpr(rt, v);
                     if l.op == LLD {
@@ -127,7 +160,7 @@ impl Cpu {
                 }
             }
             LWL => {
-                if let Some(p) = self.daddr(&l, 0, false) {
+                {
                     let w = bus.read_u32(p & !3);
                     let sh = 8 * (va as u32 & 3);
                     let old = self.gpr[rt] as u32;
@@ -136,16 +169,22 @@ impl Cpu {
                 }
             }
             LWR => {
-                if let Some(p) = self.daddr(&l, 0, false) {
+                {
                     let w = bus.read_u32(p & !3);
                     let sh = 8 * (3 - (va as u32 & 3));
-                    let old = self.gpr[rt] as u32;
-                    let v = (w >> sh) | (old & !(u32::MAX >> sh));
-                    self.wgpr(rt, v as i32 as u64);
+                    // Only a full-word merge (offset 3) sign-extends; partial
+                    // merges leave bits 63:32 of rt untouched.
+                    let v = if sh == 0 {
+                        w as i32 as u64
+                    } else {
+                        let old = self.gpr[rt];
+                        (w >> sh) as u64 | (old & !((u32::MAX >> sh) as u64))
+                    };
+                    self.wgpr(rt, v);
                 }
             }
             LDL => {
-                if let Some(p) = self.daddr(&l, 0, false) {
+                {
                     let d = bus.read_u64(p & !7);
                     let sh = 8 * (va as u32 & 7);
                     let old = self.gpr[rt];
@@ -154,7 +193,7 @@ impl Cpu {
                 }
             }
             LDR => {
-                if let Some(p) = self.daddr(&l, 0, false) {
+                {
                     let d = bus.read_u64(p & !7);
                     let sh = 8 * (7 - (va as u32 & 7));
                     let old = self.gpr[rt];
@@ -163,39 +202,39 @@ impl Cpu {
                 }
             }
             LWC1 => {
-                if let Some(p) = self.daddr(&l, 3, false) {
+                {
                     let v = bus.read_u32(p);
                     self.set_fpr_s(rt, v);
                 }
             }
             LDC1 => {
-                if let Some(p) = self.daddr(&l, 7, false) {
+                {
                     let v = bus.read_u64(p);
                     self.set_fpr_d(rt, v);
                 }
             }
             SB => {
-                if let Some(p) = self.daddr(&l, 0, true) {
+                {
                     bus.write_u8(p, l.data as u8);
                 }
             }
             SH => {
-                if let Some(p) = self.daddr(&l, 1, true) {
+                {
                     bus.write_u16(p, l.data as u16);
                 }
             }
             SW | SWC1 => {
-                if let Some(p) = self.daddr(&l, 3, true) {
+                {
                     bus.write_u32(p, l.data as u32);
                 }
             }
             SD | SDC1 => {
-                if let Some(p) = self.daddr(&l, 7, true) {
+                {
                     bus.write_u64(p, l.data);
                 }
             }
             SC => {
-                if let Some(p) = self.daddr(&l, 3, true) {
+                {
                     if self.ll_bit {
                         bus.write_u32(p, l.data as u32);
                     }
@@ -203,7 +242,7 @@ impl Cpu {
                 }
             }
             SCD => {
-                if let Some(p) = self.daddr(&l, 7, true) {
+                {
                     if self.ll_bit {
                         bus.write_u64(p, l.data);
                     }
@@ -211,7 +250,7 @@ impl Cpu {
                 }
             }
             SWL => {
-                if let Some(p) = self.daddr(&l, 0, true) {
+                {
                     let base = p & !3;
                     let k = p & 3;
                     let w = l.data as u32;
@@ -225,7 +264,7 @@ impl Cpu {
                 }
             }
             SWR => {
-                if let Some(p) = self.daddr(&l, 0, true) {
+                {
                     let base = p & !3;
                     let k = p & 3;
                     let w = l.data as u32;
@@ -240,7 +279,7 @@ impl Cpu {
                 }
             }
             SDL => {
-                if let Some(p) = self.daddr(&l, 0, true) {
+                {
                     let base = p & !7;
                     let k = p & 7;
                     let d = l.data;
@@ -254,7 +293,7 @@ impl Cpu {
                 }
             }
             SDR => {
-                if let Some(p) = self.daddr(&l, 0, true) {
+                {
                     let base = p & !7;
                     let k = p & 7;
                     let d = l.data;
@@ -268,12 +307,11 @@ impl Cpu {
                     }
                 }
             }
-            CACHE => self.cache_op(&l),
             _ => {}
         }
     }
 
-    fn cache_op(&mut self, l: &ExDc) {
+    fn cache_op<B: Bus>(&mut self, bus: &mut B, l: &ExDc) {
         let opc = l.rt as u32;
         let va = l.vaddr;
         // Index operations use the virtual address directly.
@@ -289,6 +327,53 @@ impl Cpu {
                 }
             }
         };
-        self.cache_maintenance(opc, va, pa);
+        self.cache_maintenance(bus, opc, va, pa);
+    }
+}
+
+/// One 16-byte D-cache line seen as a bus (addresses are taken modulo 16).
+struct LineBus<'a> {
+    line: &'a mut [u8],
+}
+
+impl LineBus<'_> {
+    #[inline]
+    fn get<const N: usize>(&self, a: u32) -> [u8; N] {
+        let o = (a & 15) as usize;
+        let mut b = [0u8; N];
+        b.copy_from_slice(&self.line[o..o + N]);
+        b
+    }
+    #[inline]
+    fn put(&mut self, a: u32, b: &[u8]) {
+        let o = (a & 15) as usize;
+        self.line[o..o + b.len()].copy_from_slice(b);
+    }
+}
+
+impl Bus for LineBus<'_> {
+    fn read_u8(&mut self, a: u32) -> u8 {
+        self.get::<1>(a)[0]
+    }
+    fn read_u16(&mut self, a: u32) -> u16 {
+        u16::from_be_bytes(self.get(a))
+    }
+    fn read_u32(&mut self, a: u32) -> u32 {
+        u32::from_be_bytes(self.get(a))
+    }
+    fn read_u64(&mut self, a: u32) -> u64 {
+        u64::from_be_bytes(self.get(a))
+    }
+    fn write_u8(&mut self, a: u32, v: u8) {
+        self.put(a, &[v]);
+    }
+    fn write_u16(&mut self, a: u32, v: u16) {
+        self.put(a, &v.to_be_bytes());
+    }
+    fn write_u32(&mut self, a: u32, v: u32) {
+        self.put(a, &v.to_be_bytes());
+    }
+    fn write_u64(&mut self, a: u32, v: u64) {
+        self.put(a, &v.to_be_bytes());
     }
 }

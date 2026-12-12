@@ -207,6 +207,18 @@ fn systemtest_failures(text: &str) -> Option<u64> {
                 }
             }
         }
+        // Newer versions: `Finished in 5.38s. Base: Failed 151 of 3721 tests (...)`.
+        if let Some(idx) = line.find("Finished in") {
+            if let Some(fidx) = line[idx..].find("Failed ") {
+                let num: String = line[idx + fidx + "Failed ".len()..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(n) = num.parse() {
+                    return Some(n);
+                }
+            }
+        }
     }
     None
 }
@@ -332,5 +344,9 @@ mod tests {
         assert_eq!(systemtest_failures("noise\nDone! Tests: 262. Failed: 0\n"), Some(0));
         assert_eq!(systemtest_failures("Done! Tests: 262. Failed: 3"), Some(3));
         assert_eq!(systemtest_failures("nothing here"), None);
+        assert_eq!(
+            systemtest_failures("Finished in 5.38s. Base: Failed 151 of 3721 tests (95% success rate)"),
+            Some(151)
+        );
     }
 }

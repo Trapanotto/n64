@@ -63,7 +63,8 @@ pub(crate) trait Fp:
     fn fabs(self) -> Self;
     fn szero(neg: bool) -> Self;
     fn from_i64(i: i64) -> Self;
-    fn read(cpu: &Cpu, r: usize) -> Self;
+    /// Arithmetic source operand; `ft` selects the ft-field semantics.
+    fn read(cpu: &Cpu, r: usize, ft: bool) -> Self;
     fn write(cpu: &mut Cpu, r: usize, v: Self);
     /// CVT.S from this format (None = unimplemented).
     fn cvt_s(x: &mut Fx, a: Self) -> Option<f32>;
@@ -130,12 +131,12 @@ impl Fp for f32 {
         i as f32
     }
     #[inline]
-    fn read(cpu: &Cpu, r: usize) -> Self {
-        f32::from_bits(cpu.fpr_s(r))
+    fn read(cpu: &Cpu, r: usize, ft: bool) -> Self {
+        f32::from_bits(cpu.fop_src(r, ft) as u32)
     }
     #[inline]
     fn write(cpu: &mut Cpu, r: usize, v: Self) {
-        cpu.set_fpr_s(r, v.to_bits())
+        cpu.fop_dst(r, v.to_bits() as u64)
     }
     fn cvt_s(x: &mut Fx, _a: Self) -> Option<f32> {
         x.cause |= C_E;
@@ -208,12 +209,12 @@ impl Fp for f64 {
         i as f64
     }
     #[inline]
-    fn read(cpu: &Cpu, r: usize) -> Self {
-        f64::from_bits(cpu.fpr_d(r))
+    fn read(cpu: &Cpu, r: usize, ft: bool) -> Self {
+        f64::from_bits(cpu.fop_src(r, ft))
     }
     #[inline]
     fn write(cpu: &mut Cpu, r: usize, v: Self) {
-        cpu.set_fpr_d(r, v.to_bits())
+        cpu.fop_dst(r, v.to_bits())
     }
     fn cvt_s(x: &mut Fx, a: Self) -> Option<f32> {
         if !check1(x, a) {
@@ -647,6 +648,22 @@ impl Cpu {
         }
     }
 
+    /// Source operand of an arithmetic/conversion instruction: the whole
+    /// 64-bit register. With FR=0 the low bit of the fs index is ignored
+    /// (the ft index is used as-is).
+    #[inline]
+    pub(crate) fn fop_src(&self, r: usize, ft: bool) -> u64 {
+        self.fpr[if self.fr() || ft { r } else { r & !1 }]
+    }
+
+    /// Destination of an arithmetic/conversion instruction: always the
+    /// register named by fd (even with FR=0), all 64 bits written (32-bit
+    /// results are zero-extended).
+    #[inline]
+    pub(crate) fn fop_dst(&mut self, r: usize, v: u64) {
+        self.fpr[r] = v;
+    }
+
     pub(crate) fn cop1(&mut self, inst: u32, pc: u64, bd: bool) {
         if !self.cu(1) {
             return self.exception(EXC_CPU, pc, bd, 1, 0x180);
@@ -730,14 +747,14 @@ impl Cpu {
         let fs = ((inst >> 11) & 31) as usize;
         let fd = ((inst >> 6) & 31) as usize;
         if funct == 6 {
-            // MOV.fmt: plain copy, no exceptions.
-            let a = F::read(self, fs);
-            F::write(self, fd, a);
+            // MOV.fmt: plain 64-bit copy, no exceptions.
+            let a = self.fop_src(fs, false);
+            self.fop_dst(fd, a);
             return;
         }
         let mut x = Fx::new(self.fcr31);
-        let a = F::read(self, fs);
-        let b = F::read(self, ft);
+        let a = F::read(self, fs, false);
+        let b = F::read(self, ft, true);
         let rm = x.rm;
         let (res, lat) = match funct {
             0 => (FRes::Same(f_add(&mut x, a, b)), F::LAT_ADD),
@@ -792,10 +809,10 @@ impl Cpu {
         }
         match res {
             FRes::Same(v) => F::write(self, fd, v),
-            FRes::S(v) => self.set_fpr_s(fd, v.to_bits()),
-            FRes::D(v) => self.set_fpr_d(fd, v.to_bits()),
-            FRes::W(v) => self.set_fpr_s(fd, v as u32),
-            FRes::L(v) => self.set_fpr_d(fd, v as u64),
+            FRes::S(v) => self.fop_dst(fd, v.to_bits() as u64),
+            FRes::D(v) => self.fop_dst(fd, v.to_bits()),
+            FRes::W(v) => self.fop_dst(fd, v as u32 as u64),
+            FRes::L(v) => self.fop_dst(fd, v as u64),
             FRes::Cond(c) => {
                 if c {
                     self.fcr31 |= COND_BIT
@@ -812,7 +829,7 @@ impl Cpu {
         let fs = ((inst >> 11) & 31) as usize;
         let fd = ((inst >> 6) & 31) as usize;
         let long = (inst >> 21) & 31 == 21;
-        let i = if long { self.fpr_d(fs) as i64 } else { self.fpr_s(fs) as i32 as i64 };
+        let i = if long { self.fop_src(fs, false) as i64 } else { self.fop_src(fs, false) as u32 as i32 as i64 };
         let mut x = Fx::new(self.fcr31);
         if long && (i >> 55) != 0 && (i >> 55) != -1 {
             x.cause |= C_E;
@@ -829,8 +846,8 @@ impl Cpu {
             return;
         }
         match res {
-            FRes::S(v) => self.set_fpr_s(fd, v.to_bits()),
-            FRes::D(v) => self.set_fpr_d(fd, v.to_bits()),
+            FRes::S(v) => self.fop_dst(fd, v.to_bits() as u64),
+            FRes::D(v) => self.fop_dst(fd, v.to_bits()),
             _ => {}
         }
         self.stall += 4;

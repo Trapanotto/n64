@@ -622,7 +622,8 @@ fn dpc_status_and_registers() {
     assert_eq!(r.read_reg(DPC_END), 0x12_3468);
     assert_eq!(r.read_reg(DPC_CURRENT), 0x12_3458);
     let st = r.read_reg(DPC_STATUS);
-    assert!(st & STATUS_START_VALID == 0 && st & STATUS_END_VALID != 0);
+    assert!(st & STATUS_START_VALID == 0 && st & STATUS_END_VALID == 0);
+    assert!(st & STATUS_PIPE_BUSY != 0 && st & STATUS_START_GCLK != 0);
 
     // Freeze holds processing.
     let mut h = H::new();
