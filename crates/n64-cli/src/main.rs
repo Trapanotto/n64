@@ -153,6 +153,17 @@ fn main() -> ExitCode {
         "n64-cli: frames={frames_run} cycles={cycles} wall={elapsed:.3}s speed={speed_pct:.2}% of 93.75 MHz"
     );
 
+    let cpu = n64.cpu();
+    eprintln!(
+        "n64-cli: pc={:016X} status={:08X} cause={:08X} epc={:016X} badvaddr={:016X} ra={:016X}",
+        cpu.pc(),
+        cpu.cp0_reg(12) as u32,
+        cpu.cp0_reg(13) as u32,
+        cpu.cp0_reg(14),
+        cpu.cp0_reg(8),
+        cpu.gpr(31)
+    );
+
     let text = String::from_utf8_lossy(&accumulated);
     if let Some(failed) = systemtest_failures(&text) {
         if failed > 0 {

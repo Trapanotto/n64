@@ -173,6 +173,7 @@ pub(crate) struct Combine {
     pub a_d: [u8; 2],
     pub uses_tex: bool,
     pub uses_noise: bool,
+    pub uses_lod: bool,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -655,6 +656,7 @@ impl Rdp {
             a_d: [ALPHA_ABD[g(9, 3)], ALPHA_ABD[g(0, 3)]],
             uses_tex: false,
             uses_noise: false,
+            uses_lod: false,
         };
         let all = [
             c.rgb_a[0], c.rgb_a[1], c.rgb_b[0], c.rgb_b[1], c.rgb_c[0], c.rgb_c[1], c.rgb_d[0],
@@ -665,6 +667,7 @@ impl Rdp {
             .iter()
             .any(|&s| matches!(s, S_TEX0 | S_TEX1 | S_TEX0_A | S_TEX1_A | S_LOD));
         c.uses_noise = all.contains(&S_NOISE);
+        c.uses_lod = all.contains(&S_LOD);
         self.cc = c;
     }
 

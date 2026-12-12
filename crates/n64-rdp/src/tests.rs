@@ -719,3 +719,50 @@ fn fuzz_render_paths_do_not_panic() {
         h.exec(&cmds);
     }
 }
+
+/// Regression (Peter Lemon Cycle1TextureRectangle*): the combiner computes
+/// alpha = TEX0_ALPHA * LOD_FRACTION with tex_lod_en off. LOD_FRACTION must
+/// still be computed and, with max_level 0, reads 0xFF (distant), including
+/// for magnified (DsDx = 0.5) rectangles. Previously it stayed 0, so the
+/// force-blended texture was invisible.
+#[test]
+fn texrect_1cycle_alpha_times_lod_fraction() {
+    for (dsdx, scale) in [(1i16 << 10, 1u32), (0x200, 2)] {
+        let mut h = H::new();
+        let tex = rgba16_texture(&mut h); // all texels opaque
+        h.put16(TEX + 2, 0x0000); // texel (1,0) fully transparent
+        let mut c = setup16();
+        c.extend([
+            other_modes(3, 0, 0),
+            fill_color(0xFF01_FF01),
+            fill_rect(0, 0, 63 << 2, 63 << 2),
+            // SAMPLE_TYPE | BI_LERP_0 | ALPHA_DITHER_SEL_NO_DITHER | B_M2A_0_1
+            // | FORCE_BLEND | IMAGE_READ_EN (RGB dither off here for exact values)
+            other_modes(0, (1 << 45) | (1 << 43) | NO_DITHER, blend_mux(0, 0, 1, 0) | FORCE_BLEND | IMAGE_READ),
+            // Cycle 1: RGB (ONE - 0) * TEX0 + 0 ; alpha (TEX0 - 0) * LOD_FRAC + 0
+            combine2([0, 0, 0, 0, 0, 0, 0, 0], [6, 15, 1, 7, 1, 7, 0, 7]),
+            tex_image(0, 2, 4, TEX),
+            set_tile(0, 2, 1, 0, 0),
+            load_tile(0, 0, 0, 3 << 2, 3 << 2),
+        ]);
+        let n = 4 * scale as u64;
+        c.extend(tex_rect(0, 8 << 2, 8 << 2, (8 + n) << 2, (8 + n) << 2, 0, 0, dsdx, dsdx));
+        h.exec(&c);
+        for j in 0..4u32 {
+            for i in 0..4u32 {
+                // Sample the top-left output pixel of each texel (frac = 0).
+                let got = h.px16(8 + i * scale, 8 + j * scale);
+                if (i, j) == (1, 0) {
+                    assert_eq!(got >> 1, 0xFF01 >> 1, "scale {scale}: transparent texel shows background");
+                } else {
+                    // Opaque texel: a = 31, so (P*31 + M*1) >> 5 may be 1 LSB off.
+                    let want = tex[(j * 4 + i) as usize];
+                    for sh in [11, 6, 1] {
+                        let (g, w) = ((got >> sh) & 31, (want >> sh) & 31);
+                        assert!(g.abs_diff(w) <= 1, "scale {scale} texel ({i},{j}): {got:04x} vs {want:04x}");
+                    }
+                }
+            }
+        }
+    }
+}

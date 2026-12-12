@@ -32,9 +32,12 @@ fn sext9(v: i32) -> i32 {
     }
 }
 
+/// Memory colour read from a 16-bit framebuffer: 5-bit channels are
+/// widened with zero low bits (no replication), so re-dithering an
+/// unchanged memory colour is stable.
 #[inline]
 fn expand5(v: u32) -> i32 {
-    ((v << 3) | (v >> 2)) as i32
+    (v << 3) as i32
 }
 
 impl Rdp {
@@ -71,7 +74,9 @@ impl Rdp {
         let magnify = lod < 32;
         let lvl = if magnify { 0 } else { 31 - ((lod >> 5) as u32).leading_zeros() as i32 };
         let max_level = p.max_level as i32;
-        let distant = !magnify && lvl >= max_level;
+        // "Distant" (at or beyond the last level) wins over magnification:
+        // with max_level 0 every LOD is distant and lod_frac reads 0xFF.
+        let distant = lvl >= max_level;
         let (l_tile, frac) = if distant {
             (max_level, 0xFF)
         } else if magnify {
@@ -288,10 +293,16 @@ impl Rdp {
         let mut tex1 = [0i32; 4];
         if self.cc.uses_tex {
             let (s, t) = self.texcoord(a[A_S], a[A_T], a[A_W]);
-            let (t0, t1) = if self.om.lod_en {
+            // LOD_FRACTION is computed whenever LOD is enabled or the
+            // combiner reads it; tile selection only changes with lod_en.
+            let (t0, t1) = if self.om.lod_en || self.cc.uses_lod {
                 let (t0, t1, lf) = self.lod(a, s, t);
                 self.inp[S_LOD as usize] = [lf; 4];
-                (t0, t1)
+                if self.om.lod_en {
+                    (t0, t1)
+                } else {
+                    (self.prim.tile, (self.prim.tile + 1) & 7)
+                }
             } else {
                 (self.prim.tile, (self.prim.tile + 1) & 7)
             };
