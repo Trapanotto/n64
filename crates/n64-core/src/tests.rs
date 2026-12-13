@@ -170,7 +170,13 @@ fn si_joybus_controller() {
     assert_ne!(r[9] & 0x80, 0, "absent controller flags error");
     let r = joy_block(&mut s, &[0xFF, 0x01, 0x04, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]);
     assert_eq!(&r[4..8], &[0x80, 0x02, (-5i8) as u8, 20]);
-    assert_eq!(r[63] & 1, 0);
+    // The frame stays armed: a later read without a new write returns the
+    // current controller state (libultra writes the read frame only once).
+    assert_eq!(r[63] & 1, 1);
+    s.si.ports[0].buttons = buttons::START;
+    s.write_u32(0x0480_0000, 0x1000);
+    s.write_u32(0x0480_0004, 0);
+    assert_eq!(&s.rdram[0x1004..0x1006], &[0x10, 0x00]);
     // SI interrupt after a delay
     let due = s.ev[crate::sys::EV_SI];
     assert_eq!(s.read_u32(0x0480_0018) & 1, 1);

@@ -35,10 +35,10 @@ impl Si {
     /// bit 0 (run joybus commands) is honoured, which only happens for SI DMA.
     pub fn pif_control(&mut self, joybus: bool) {
         let c = self.pif_ram[63];
-        if joybus && c & 0x01 != 0 {
-            self.joybus();
-            self.pif_ram[63] &= !0x01;
-        }
+        // Bit 0 (joybus frame present) stays set: the PIF runs the frame on
+        // every following read (see `pif_read`). libultra relies on this and
+        // writes the controller-read frame only once.
+        let _ = joybus;
         if c & 0x02 != 0 {
             // CIC-NUS-6105 challenge: the 30-nibble challenge in bytes
             // 0x30..0x3E is replaced by the CIC's response; the last byte
@@ -68,6 +68,14 @@ impl Si {
         }
         if c & 0x40 != 0 {
             self.pif_ram = [0; 64];
+        }
+    }
+
+    /// Called before a PIF RAM -> RDRAM DMA: runs the stored joybus frame so
+    /// the read returns fresh controller state.
+    pub fn pif_read(&mut self) {
+        if self.pif_ram[63] & 0x01 != 0 {
+            self.joybus();
         }
     }
 
@@ -218,6 +226,7 @@ impl System {
                 if addr + 64 <= self.rdram.len() {
                     if (a >> 2) & 7 == 1 {
                         // PIF RAM -> RDRAM
+                        self.si.pif_read();
                         self.rdram[addr..addr + 64].copy_from_slice(&self.si.pif_ram);
                     } else {
                         // RDRAM -> PIF RAM, then the PIF acts on it.

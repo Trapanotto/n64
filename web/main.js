@@ -256,9 +256,25 @@ function normKey(key) {
 }
 
 function isTyping(target) {
-  return target instanceof HTMLElement &&
-    (target.isContentEditable || target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') return true;
+  // Only text-like inputs swallow keys; the file picker and checkboxes keep
+  // focus after a click and must not block the controller.
+  if (target.tagName === 'INPUT') {
+    return !['file', 'checkbox', 'radio', 'button', 'submit', 'range'].includes(target.type);
+  }
+  return false;
 }
+
+// Controls keep keyboard focus after a click; Enter/Space would then trigger
+// them again instead of reaching the game. Hand focus back to the page.
+document.addEventListener('change', (e) => {
+  if (e.target instanceof HTMLInputElement && !isTyping(e.target)) e.target.blur();
+});
+document.addEventListener('click', (e) => {
+  const el = e.target instanceof Element ? e.target.closest('button') : null;
+  if (el) el.blur();
+});
 
 window.addEventListener('keydown', (e) => {
   if (isTyping(e.target)) return;
