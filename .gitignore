@@ -1,6 +1,7 @@
 /target/
 /tests/roms/
-/web/pkg/
+/web/pkg/*
+!/web/pkg/n64_wasm.wasm
 *.z64
 *.n64
 *.v64
