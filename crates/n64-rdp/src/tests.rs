@@ -243,26 +243,83 @@ fn flat_modes() -> Vec<u64> {
 
 #[test]
 fn flat_triangle_pixel_set_and_coverage() {
-    let mut h = H::new();
-    let mut c = setup16();
-    c.extend(flat_modes());
-    // Right triangle: left edge x = 0, right edge x = y, y in [0, 8).
-    c.extend(tri_edges(0x08, true, 32, 32, 0, 8 << 16, 0, 0, 0, 0, 1 << 16));
-    h.exec(&c);
-    for y in 0..10u32 {
-        for x in 0..10u32 {
-            let drawn = y < 8 && x <= y;
-            let v = h.px16(x, y);
-            assert_eq!(v != 0, drawn, "({x},{y}) = {v:04x}");
-            if drawn {
-                assert_eq!(v >> 1, 0xF800 >> 1);
-                // Stored coverage (clamp mode, no blend) = popcount - 1.
-                let cvg = (((v & 1) << 2) as u8) | h.hidden16(x, y);
-                let expect = if x == y { 1 } else { 7 };
-                assert_eq!(cvg, expect, "cvg at ({x},{y})");
+    // Right triangle: left edge x = 0, right edge x = y, y in [0, 8). The
+    // diagonal pixels (x == y) only have samples on sub-scanlines 2..3.
+    for aa in [false, true] {
+        let mut h = H::new();
+        let mut c = setup16();
+        let lo = blend_mux(0, 0, 0, 0) | if aa { 1 << 3 } else { 0 };
+        c.extend([other_modes(0, NO_DITHER | BI_LERP, lo), combine_pass(3, 3), prim_color(0xF800_00FF)]);
+        c.extend(tri_edges(0x08, true, 32, 32, 0, 8 << 16, 0, 0, 0, 0, 1 << 16));
+        h.exec(&c);
+        for y in 0..10u32 {
+            for x in 0..10u32 {
+                // Without AA a pixel is written only if its first sample
+                // (sub-scanline 0, x offset 0) is covered; with AA any
+                // coverage writes it.
+                let drawn = y < 8 && (x < y || (aa && x == y));
+                let v = h.px16(x, y);
+                assert_eq!(v != 0, drawn, "aa={aa} ({x},{y}) = {v:04x}");
+                if drawn {
+                    assert_eq!(v >> 1, 0xF800 >> 1);
+                    // Stored coverage (clamp mode, no blend) = popcount - 1.
+                    let cvg = (((v & 1) << 2) as u8) | h.hidden16(x, y);
+                    let expect = if x == y { 1 } else { 7 };
+                    assert_eq!(cvg, expect, "cvg at ({x},{y})");
+                }
             }
         }
     }
+}
+
+/// Regression (Mario Kart 64 billboards): with AA + coverage x alpha +
+/// alpha_cvg_select (TEX_EDGE render mode) texels with alpha 0 reduce the
+/// coverage to 0, and such pixels must write neither colour nor Z.
+#[test]
+fn zero_coverage_after_cvg_times_alpha_is_not_written() {
+    let mut h = H::new();
+    // CI8 texture, 2x1: index 0 -> transparent black, index 1 -> opaque red.
+    h.put16(TEX + 0x100, 0x0000);
+    h.put16(TEX + 0x102, 0xF801);
+    h.ram[TEX as usize] = 0;
+    h.ram[TEX as usize + 1] = 1;
+    let mut c = vec![
+        color_image(2, W as u64, ZB),
+        scissor(0, 0, 256, 256),
+        other_modes(3, 0, 0),
+        fill_color(0xFFFC_FFFC),
+        fill_rect(0, 0, 7 << 2, 7 << 2),
+        color_image(2, W as u64, FB),
+        fill_color(0x07C1_07C1),
+        fill_rect(0, 0, 7 << 2, 7 << 2),
+        mask_image(ZB),
+        tex_image(0, 2, 1, TEX + 0x100),
+        set_tile(0, 2, 0, 0x100, 7),
+        load_tlut(7, 2),
+        tex_image(2, 1, 8, TEX),
+        set_tile(2, 1, 1, 0, 0),
+        load_tile(0, 0, 0, 7 << 2, 0),
+        // G_RM_AA_ZB_TEX_EDGE-like: AA, IM_RD, Z cmp/upd, CVG_X_ALPHA, ALPHA_CVG_SEL,
+        // blender P=pixel A=pixel alpha M=memory B=memory alpha.
+        other_modes(
+            0,
+            NO_DITHER | BI_LERP | EN_TLUT,
+            blend_mux(0, 0, 1, 1) | (1 << 13) | (1 << 12) | (1 << 3) | IMAGE_READ | Z_COMPARE | Z_UPDATE,
+        ),
+        combine_pass(1, 1),
+    ];
+    // Texel s = x (point sampled, s clamped to the 2-texel tile).
+    c.push((0x32 << 56) | (1 << 2 << 12));
+    c.extend(tex_rect(0, 0, 0, 2 << 2, 1 << 2, 0, 0, 1 << 10, 1 << 10));
+    h.exec(&c);
+    assert_eq!(h.px16(0, 0), 0x07C1, "alpha-0 texel must not be written");
+    assert_eq!(h.px16(1, 0) >> 1, 0xF801 >> 1, "opaque texel is written");
+    let z = |x: u32| {
+        let a = (ZB + x * 2) as usize;
+        u16::from_be_bytes([h.ram[a], h.ram[a + 1]])
+    };
+    assert_eq!(z(0), 0xFFFC, "Z not updated for the rejected pixel");
+    assert_ne!(z(1), 0xFFFC);
 }
 
 #[test]

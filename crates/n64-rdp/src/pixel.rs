@@ -395,6 +395,13 @@ impl Rdp {
                 return;
             }
         }
+        // Write gate: with anti-aliasing the pixel is only written (colour
+        // and Z) if its coverage, after coverage x alpha, is non-zero; without
+        // anti-aliasing only if the pixel's first sample point (sub-scanline
+        // 0, x offset 0) is covered.
+        if if om.aa { cvg == 0 } else { mask & 1 == 0 } {
+            return;
+        }
 
         // Memory
         let img = self.color_img;
