@@ -1254,3 +1254,33 @@ fn reset_clears_state() {
     assert_eq!(rsp.read_pc(), 0);
     assert_eq!(rsp.read_reg(4, &mut h), 1);
 }
+
+/// Addresses written while a transfer is running belong to the next request,
+/// even if the running transfer completes before the length register is
+/// written (F3DZEX queues its display-list fetch behind an output flush this
+/// way); unwritten registers still continue from the finished transfer.
+#[test]
+fn dma_addresses_written_while_busy_survive_completion() {
+    let (mut rsp, mut h) = setup();
+    for i in 0..0x20 {
+        rsp.mem_mut()[0x200 + i] = 0x60 + i as u8;
+        h.rdram[0x5000 + i] = 0x90 + i as u8;
+    }
+    rsp.write_reg(0, 0x200, &mut h);
+    rsp.write_reg(1, 0x8000, &mut h);
+    rsp.write_reg(3, 0x1F, &mut h); // 32-byte flush to RDRAM
+    rsp.write_reg(0, 0x920, &mut h);
+    rsp.write_reg(1, 0x5000, &mut h);
+    finish_dma(&mut rsp, &mut h); // flush completes before the length write
+    assert_eq!(rsp.read_reg(0, &mut h), 0x220);
+    rsp.write_reg(2, 0x1F, &mut h);
+    finish_dma(&mut rsp, &mut h);
+    assert_eq!(&rsp.mem()[0x920..0x940], &h.rdram[0x5000..0x5020]);
+    assert_eq!(&h.rdram[0x8000..0x8020], &rsp.mem()[0x200..0x220]);
+
+    // Only DRAM_ADDR rewritten: MEM_ADDR continues after the last transfer.
+    rsp.write_reg(1, 0x5000, &mut h);
+    rsp.write_reg(2, 0x7, &mut h);
+    finish_dma(&mut rsp, &mut h);
+    assert_eq!(&rsp.mem()[0x940..0x948], &h.rdram[0x5000..0x5008]);
+}

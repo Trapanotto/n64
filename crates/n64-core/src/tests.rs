@@ -506,3 +506,21 @@ fn fast_mode_matches_cycle_mode() {
     sw.run_cycles(20_000);
     assert_eq!(accuracy_results(&sw), expect);
 }
+
+#[test]
+fn pif_cic_6105_challenge() {
+    // All-zero challenge, worked by hand through the algorithm: key 0xB
+    // gives 0xB, then LUT1 → 0xF, LUT0 → 0x9, then 0xF/0x9 alternate.
+    let mut s = sys();
+    s.write_u32(0x1FC0_07FC, 0x02);
+    assert_eq!(s.si.pif_ram[48..52], [0xBF, 0x9F, 0x9F, 0x9F]);
+    assert_eq!(s.si.pif_ram[62], 0x9F);
+    assert_eq!(s.si.pif_ram[63], 0);
+    // Non-trivial challenge: first nibble 1 → (0xB + 5) & 0xF = 0.
+    let mut c = [0u8; 30];
+    c[0] = 1;
+    let r = crate::si::cic_6105_response(&c);
+    assert_eq!(r[0], 0x0);
+    // mag 0 with sgn 0 → stays on LUT0: key = LUT0[0] = 4.
+    assert_eq!(r[1], 0x4);
+}

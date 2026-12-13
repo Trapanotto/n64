@@ -67,6 +67,11 @@ struct DmaRegs {
     skip: u32,
     /// true = WR_LEN (SP mem → RDRAM).
     write: bool,
+    /// (Pending registers only) MEM_ADDR / DRAM_ADDR were written since
+    /// the current transfer started, so they must not be replaced by the
+    /// current transfer's continuation address when it completes.
+    mem_set: bool,
+    dram_set: bool,
 }
 
 impl DmaRegs {
@@ -203,12 +208,14 @@ impl Rsp {
         match reg & 7 {
             0 => {
                 self.dma_pend.mem_addr = value & 0x1FF8;
+                self.dma_pend.mem_set = true;
                 if !self.dma_busy {
                     self.dma_cur.mem_addr = self.dma_pend.mem_addr;
                 }
             }
             1 => {
                 self.dma_pend.dram_addr = value & 0xFF_FFF8;
+                self.dma_pend.dram_set = true;
                 if !self.dma_busy {
                     self.dma_cur.dram_addr = self.dma_pend.dram_addr;
                 }
@@ -336,6 +343,8 @@ impl Rsp {
         }
         self.dma_cur = self.dma_pend;
         self.dma_busy = true;
+        self.dma_pend.mem_set = false;
+        self.dma_pend.dram_set = false;
         self.dma_full = false;
         self.dma_timer = Self::dma_row_cycles(self.dma_cur.len);
     }
@@ -354,14 +363,17 @@ impl Rsp {
         if self.dma_cur.count == 0 {
             self.dma_cur.len = 0xFF8;
             self.dma_busy = false;
-            if self.dma_full {
-                self.dma_try_start();
-            } else {
-                // Addresses keep counting: a later request without new
-                // address writes continues where this one stopped.
+            // Addresses keep counting: a later request without new address
+            // writes continues where this one stopped. Addresses written
+            // while this transfer was running belong to the next request
+            // and are kept.
+            if !self.dma_pend.mem_set {
                 self.dma_pend.mem_addr = self.dma_cur.mem_addr;
+            }
+            if !self.dma_pend.dram_set {
                 self.dma_pend.dram_addr = self.dma_cur.dram_addr;
             }
+            self.dma_try_start();
         } else {
             self.dma_cur.count -= 1;
             self.dma_timer = Self::dma_row_cycles(self.dma_cur.len);

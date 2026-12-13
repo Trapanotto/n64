@@ -39,6 +39,22 @@ impl Si {
             self.joybus();
             self.pif_ram[63] &= !0x01;
         }
+        if c & 0x02 != 0 {
+            // CIC-NUS-6105 challenge: the 30-nibble challenge in bytes
+            // 0x30..0x3E is replaced by the CIC's response; the last byte
+            // (including this command bit) reads back as 0.
+            let mut nib = [0u8; 30];
+            for i in 0..15 {
+                nib[2 * i] = self.pif_ram[48 + i] >> 4;
+                nib[2 * i + 1] = self.pif_ram[48 + i] & 15;
+            }
+            let rsp = cic_6105_response(&nib);
+            for i in 0..15 {
+                self.pif_ram[48 + i] = rsp[2 * i] << 4 | rsp[2 * i + 1];
+            }
+            self.pif_ram[63] = 0;
+            return;
+        }
         if c & 0x08 != 0 {
             // Terminate boot: nothing to do under HLE.
             self.pif_ram[63] &= !0x08;
@@ -222,4 +238,30 @@ impl System {
         self.si.busy = false;
         self.mi.raise(MI_INTR_SI);
     }
+}
+
+/// CIC-NUS-6105 challenge/response (PIF command bit 0x02): one response
+/// nibble per challenge nibble (n64brew "PIF-NUS", X-Scale's algorithm).
+pub(crate) fn cic_6105_response(chl: &[u8; 30]) -> [u8; 30] {
+    const LUT0: [u8; 16] = [0x4, 0x7, 0xA, 0x7, 0xE, 0x5, 0xE, 0x1, 0xC, 0xF, 0x8, 0xF, 0x6, 0x3, 0x6, 0x9];
+    const LUT1: [u8; 16] = [0x4, 0x1, 0xA, 0x7, 0xE, 0x5, 0xE, 0x1, 0xC, 0x9, 0x8, 0x5, 0x6, 0x3, 0xC, 0x9];
+    let mut rsp = [0u8; 30];
+    let mut key = 0xBu8;
+    let mut alt = false; // using LUT1
+    for i in 0..30 {
+        let r = key.wrapping_add(5u8.wrapping_mul(chl[i])) & 0xF;
+        rsp[i] = r;
+        key = if alt { LUT1[r as usize] } else { LUT0[r as usize] };
+        let sgn = (r >> 3) & 1;
+        let mag = if sgn == 1 { !r } else { r } & 7;
+        let mut m = if mag % 3 == 1 { sgn } else { 1 - sgn };
+        if alt && (r == 0x1 || r == 0x9) {
+            m = 1;
+        }
+        if alt && (r == 0xB || r == 0xE) {
+            m = 0;
+        }
+        alt = m == 1;
+    }
+    rsp
 }
