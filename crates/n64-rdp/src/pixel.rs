@@ -40,6 +40,28 @@ fn expand5(v: u32) -> i32 {
     (v << 3) as i32
 }
 
+/// floor(2^32 / d) + 1 for d in 1..=63 (index 0 unused): for 0 <= n < 2^24,
+/// (n * BLEND_RECIP[d]) >> 32 == n / d.
+static BLEND_RECIP: [u64; 64] = {
+    let mut t = [0u64; 64];
+    let mut d = 1;
+    while d < 64 {
+        t[d] = (1u64 << 32) / d as u64 + 1;
+        d += 1;
+    }
+    t
+};
+
+/// `num / den` (truncating, as i32 division) for the blender.
+#[inline(always)]
+fn blend_div(num: i32, recip: u64, den: i32) -> i32 {
+    if (num as u32) < 1 << 24 {
+        ((num as u64 * recip) >> 32) as i32
+    } else {
+        num / den
+    }
+}
+
 impl Rdp {
     #[inline]
     fn texcoord(&self, s: i32, t: i32, w: i32) -> (i32, i32) {
@@ -185,10 +207,11 @@ impl Rdp {
         };
         let mut out = [0i32; 3];
         let div = !shift_only && !om.force_blend;
-        let den = a + b + 1;
+        // den is 1..=63; num / den via an exact reciprocal multiply.
+        let recip = BLEND_RECIP[(a + b + 1) as usize & 63];
         for i in 0..3 {
             let num = p[i] * a + m[i] * (b + 1);
-            out[i] = if div { num / den } else { num >> 5 }.clamp(0, 255);
+            out[i] = if div { blend_div(num, recip, a + b + 1) } else { num >> 5 }.clamp(0, 255);
         }
         out
     }
@@ -461,6 +484,19 @@ impl Rdp {
                 if let Some(h) = self.hidden.get_mut(i >> 1) {
                     *h = (dz_enc & 3) as u8;
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod blend_div_tests {
+    #[test]
+    fn reciprocal_division_is_exact() {
+        for d in 1..64i32 {
+            let r = super::BLEND_RECIP[d as usize];
+            for n in (0..1 << 16).chain([(1 << 24) - 1, (1 << 24) - 64, -1, -500, i32::MAX, i32::MIN]) {
+                assert_eq!(super::blend_div(n, r, d), n / d, "{n} / {d}");
             }
         }
     }

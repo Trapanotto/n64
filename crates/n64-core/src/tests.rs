@@ -449,3 +449,60 @@ fn subword_stores_drive_whole_register_onto_32bit_targets() {
     assert_eq!(s.read_u32(0x2000), 0xFF78_0000);
     assert_eq!(s.read_u32(0x2004), 0x5678_0000);
 }
+
+/// Program at ROM 0x40 (runs from DMEM at 0xA400_0040): a summing loop with a
+/// branch-likely, a store/load round trip, MULT/MFLO, then `b .`.
+fn accuracy_test_rom() -> Vec<u8> {
+    let mut r = test_rom(0x2000);
+    let prog: [u32; 13] = [
+        0x2408_0064, // addiu t0, zero, 100
+        0x2409_0000, // addiu t1, zero, 0
+        0x0128_4821, // loop: addu t1, t1, t0
+        0x2508_FFFF, // addiu t0, t0, -1
+        0x5500_FFFD, // bnel  t0, zero, loop
+        0x254A_0001, // addiu t2, t2, 1 (delay slot, only when taken)
+        0x3C0B_A400, // lui   t3, 0xA400
+        0xAD69_0100, // sw    t1, 0x100(t3)
+        0x8D6C_0100, // lw    t4, 0x100(t3)
+        0x018C_0018, // mult  t4, t4
+        0x0000_6812, // mflo  t5
+        0x1000_FFFF, // b .
+        0x0000_0000, // nop
+    ];
+    for (i, w) in prog.iter().enumerate() {
+        r[0x40 + 4 * i..0x44 + 4 * i].copy_from_slice(&w.to_be_bytes());
+    }
+    r
+}
+
+fn accuracy_results(n: &N64) -> [u64; 4] {
+    let c = n.cpu();
+    [c.gpr(9), c.gpr(10), c.gpr(12), c.gpr(13)]
+}
+
+#[test]
+fn fast_mode_matches_cycle_mode() {
+    let mut cyc = N64::new(accuracy_test_rom()).unwrap();
+    let t2 = cyc.cpu().gpr(10);
+    cyc.run_cycles(20_000);
+    let expect = [5050, t2 + 99, 5050, 5050 * 5050];
+    assert_eq!(accuracy_results(&cyc), expect);
+
+    let mut fast = N64::new(accuracy_test_rom()).unwrap();
+    fast.set_accuracy(Accuracy::Fast);
+    assert_eq!(fast.accuracy(), Accuracy::Fast);
+    fast.run_cycles(20_000);
+    assert_eq!(accuracy_results(&fast), expect);
+    assert!(fast.total_cycles() >= 20_000);
+
+    // Switching back and forth at arbitrary points.
+    let mut sw = N64::new(accuracy_test_rom()).unwrap();
+    for i in 0..400 {
+        let a = if i % 2 == 0 { Accuracy::Fast } else { Accuracy::Cycle };
+        sw.set_accuracy(a);
+        sw.run_cycles(1 + i % 7);
+    }
+    sw.set_accuracy(Accuracy::Cycle);
+    sw.run_cycles(20_000);
+    assert_eq!(accuracy_results(&sw), expect);
+}

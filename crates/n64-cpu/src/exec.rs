@@ -28,6 +28,10 @@ impl Cpu {
     pub(crate) fn branch(&mut self, taken: bool, target: u64) {
         self.icrf.bd = true;
         if taken {
+            // The delay slot (in RF) is at branch PC + 4.
+            if target.wrapping_add(4) == self.icrf.pc {
+                self.idle_flag = true;
+            }
             self.pc = target;
         }
     }
@@ -50,6 +54,7 @@ impl Cpu {
         self.exdc = ExDc { valid: true, bd, op: opc, rt: ((inst >> 16) & 31) as u8, pc, vaddr, data };
     }
 
+    #[inline(always)]
     pub(crate) fn execute(&mut self, inst: u32, pc: u64, bd: bool) {
         let rs = ((inst >> 21) & 31) as usize;
         let rt = ((inst >> 16) & 31) as usize;
@@ -399,6 +404,7 @@ impl Cpu {
 
     /// Does `inst` (about to enter EX) read the destination of the load `ldop`
     /// that is about to enter DC? (load-use interlock)
+    #[inline]
     pub(crate) fn load_use(&self, ldop: u8, dest: u32, inst: u32) -> bool {
         if ldop == op::LWC1 || ldop == op::LDC1 {
             return self.reads_fpr(inst, dest);
@@ -427,6 +433,7 @@ impl Cpu {
 }
 
 /// Does `inst` read GPR `r` as a source operand?
+#[inline]
 pub(crate) fn reads_gpr(inst: u32, r: u32) -> bool {
     let rs = (inst >> 21) & 31;
     let rt = (inst >> 16) & 31;

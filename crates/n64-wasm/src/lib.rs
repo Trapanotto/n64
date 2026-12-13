@@ -7,13 +7,15 @@
 use std::alloc::{alloc, dealloc, Layout};
 use std::ptr::addr_of_mut;
 
-use n64_core::N64;
+use n64_core::{Accuracy, N64};
 
 struct Global {
     machine: Option<N64>,
     error: Vec<u8>,
     audio: Vec<i16>,
     debug: Vec<u8>,
+    /// Fast (instruction-stepped) CPU mode, applied to every loaded machine.
+    fast: bool,
 }
 
 static mut GLOBAL: Global = Global {
@@ -21,6 +23,7 @@ static mut GLOBAL: Global = Global {
     error: Vec::new(),
     audio: Vec::new(),
     debug: Vec::new(),
+    fast: false,
 };
 
 #[allow(clippy::mut_from_ref)]
@@ -69,7 +72,8 @@ pub extern "C" fn n64_load_rom(ptr: *const u8, len: usize) -> i32 {
     // SAFETY: caller passes a valid buffer of `len` bytes (from n64_alloc).
     let rom = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
     match N64::new(rom) {
-        Ok(n64) => {
+        Ok(mut n64) => {
+            n64.set_accuracy(accuracy(g.fast));
             g.machine = Some(n64);
             g.error.clear();
             g.audio.clear();
@@ -86,6 +90,26 @@ pub extern "C" fn n64_load_rom(ptr: *const u8, len: usize) -> i32 {
 
 fn set_error(g: &mut Global, msg: &str) {
     g.error = msg.as_bytes().to_vec();
+}
+
+fn accuracy(fast: bool) -> Accuracy {
+    if fast {
+        Accuracy::Fast
+    } else {
+        Accuracy::Cycle
+    }
+}
+
+/// Select the CPU timing model: non-zero = fast (instruction-stepped),
+/// 0 = cycle-accurate pipeline. Applies to the current machine (at the
+/// next instruction boundary) and to machines loaded later.
+#[no_mangle]
+pub extern "C" fn n64_set_fast(on: i32) {
+    let g = global();
+    g.fast = on != 0;
+    if let Some(m) = g.machine.as_mut() {
+        m.set_accuracy(accuracy(g.fast));
+    }
 }
 
 #[no_mangle]

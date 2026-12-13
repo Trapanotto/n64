@@ -68,6 +68,14 @@ button:focus-visible,
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .button.primary:hover { background: var(--accent-hover); }
 
+.toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+}
+
 .rom-name {
   color: var(--muted);
   max-width: 28ch;

@@ -307,6 +307,8 @@ impl Cpu {
     pub(crate) fn cp0_read(&self, r: usize) -> u64 {
         match r {
             CAUSE => self.cause_with_lines(),
+            COUNT => self.count() as u64,
+            RANDOM => self.random(),
             7 | 21..=25 | 31 => self.cp0_latch,
             _ => self.cp0[r],
         }
@@ -314,22 +316,27 @@ impl Cpu {
 
     pub(crate) fn cp0_write(&mut self, r: usize, v: u64) {
         self.cp0_latch = v;
+        match r {
+            WIRED => {
+                self.cp0[r] = v & 63;
+                self.set_random(31);
+                return;
+            }
+            COUNT => return self.set_count(v as u32),
+            COMPARE => {
+                self.cp0[r] = v as u32 as u64;
+                self.cp0[CAUSE] &= !0x8000;
+                return self.update_compare_at();
+            }
+            _ => {}
+        }
         let c = &mut self.cp0;
         match r {
             INDEX => c[r] = v & 0x8000_003F,
             ENTRYLO0 | ENTRYLO1 => c[r] = v & 0x3FFF_FFFF,
             CONTEXT => c[r] = (c[r] & 0x7F_FFF0) | (v & 0xFFFF_FFFF_FF80_0000),
             PAGEMASK => c[r] = v & 0x01FF_E000,
-            WIRED => {
-                c[r] = v & 63;
-                c[RANDOM] = 31;
-            }
-            COUNT => c[r] = v as u32 as u64,
             ENTRYHI => c[r] = v & ENTRYHI_MASK,
-            COMPARE => {
-                c[r] = v as u32 as u64;
-                c[CAUSE] &= !0x8000;
-            }
             STATUS => c[r] = (c[r] & !STATUS_MASK) | (v & STATUS_MASK),
             CAUSE => c[r] = (c[r] & !0x300) | (v & 0x300),
             EPC | ERROREPC => c[r] = v,
@@ -377,7 +384,7 @@ impl Cpu {
             16..=31 => match inst & 63 {
                 0x01 => self.tlbr(),
                 0x02 => self.tlbw(self.cp0[INDEX] as usize & 31),
-                0x06 => self.tlbw(self.cp0[RANDOM] as usize & 31),
+                0x06 => self.tlbw(self.random() as usize & 31),
                 0x08 => self.tlbp(),
                 0x18 => self.eret(),
                 // The VR4300 does not raise a Reserved Instruction exception

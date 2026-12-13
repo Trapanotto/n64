@@ -5,6 +5,28 @@ use crate::cp0::*;
 use crate::{Cpu, ExDc};
 use n64_common::Bus;
 
+/// Address alignment mask per memory op (see `op`).
+const ALIGN: [u8; 32] = {
+    use op::*;
+    let mut t = [0u8; 32];
+    t[LH as usize] = 1;
+    t[LHU as usize] = 1;
+    t[SH as usize] = 1;
+    let w = [LW, LWU, LL, LWC1, SW, SWC1, SC];
+    let d = [LD, LLD, LDC1, SD, SDC1, SCD];
+    let mut i = 0;
+    while i < w.len() {
+        t[w[i] as usize] = 3;
+        i += 1;
+    }
+    i = 0;
+    while i < d.len() {
+        t[d[i] as usize] = 7;
+        i += 1;
+    }
+    t
+};
+
 pub(crate) mod op {
     pub const LB: u8 = 1;
     pub const LBU: u8 = 2;
@@ -67,15 +89,13 @@ impl Cpu {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn dc_stage<B: Bus>(&mut self, bus: &mut B, l: ExDc) {
         use op::*;
-        let align = match l.op {
-            CACHE => return self.cache_op(bus, &l),
-            LH | LHU | SH => 1,
-            LW | LWU | LL | LWC1 | SW | SWC1 | SC => 3,
-            LD | LLD | LDC1 | SD | SDC1 | SCD => 7,
-            _ => 0,
-        };
+        if l.op == CACHE {
+            return self.cache_op(bus, &l);
+        }
+        let align = ALIGN[(l.op & 31) as usize] as u64;
         let write = l.op >= SB;
         let Some((mut p, cached)) = self.daddr(&l, align, write) else { return };
         let mut l = l;
@@ -98,9 +118,12 @@ impl Cpu {
         }
         // Cached: run the access against the (now resident) D-cache line.
         let off = self.dcache_line(bus, p, l.vaddr, write) & !15;
-        let mut dd = core::mem::take(&mut self.ddata);
-        self.dc_exec(&mut LineBus { line: &mut dd[off..off + 16] }, l, p);
-        self.ddata = dd;
+        let mut line = [0u8; 16];
+        line.copy_from_slice(&self.ddata[off..off + 16]);
+        self.dc_exec(&mut LineBus { line: &mut line }, l, p);
+        if write {
+            self.ddata[off..off + 16].copy_from_slice(&line);
+        }
     }
 
     /// Perform the memory operation `l` at physical address `p`.

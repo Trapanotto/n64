@@ -41,11 +41,25 @@ pub mod buttons {
 /// Upper bound on cycles `run_frame` will spend waiting for a field to end.
 const FRAME_CYCLE_LIMIT: u64 = 8_000_000;
 
+/// CPU timing model, selectable at run time with [`N64::set_accuracy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Accuracy {
+    /// Cycle-accurate 5-stage pipeline: every bus access, interrupt and
+    /// Count tick happens on its exact PClock.
+    #[default]
+    Cycle,
+    /// Instruction-stepped CPU with cycle counting: each instruction runs
+    /// as a whole and time advances by its cost. Devices may observe the
+    /// CPU a few cycles late (an instruction can overshoot an event).
+    Fast,
+}
+
 pub struct N64 {
     cpu: Cpu,
     sys: System,
     /// RSP clock phase accumulator (2 RSP cycles per 3 CPU cycles).
     rsp_phase: u32,
+    accuracy: Accuracy,
     irq: bool,
 }
 
@@ -58,7 +72,7 @@ impl N64 {
         let mut sys = System::new(cart);
         let mut cpu = Cpu::new();
         boot::hle_boot(&mut cpu, &mut sys);
-        Ok(Self { cpu, sys, rsp_phase: 0, irq: false })
+        Ok(Self { cpu, sys, rsp_phase: 0, accuracy: Accuracy::Cycle, irq: false })
     }
 
     /// Run until the current video field completes (one VI vertical
@@ -67,7 +81,7 @@ impl N64 {
         self.sys.vi.frame_done = false;
         let limit = self.sys.now + FRAME_CYCLE_LIMIT;
         while !self.sys.vi.frame_done && self.sys.now < limit {
-            self.step(limit);
+            self.step_any(limit);
         }
     }
 
@@ -75,7 +89,80 @@ impl N64 {
     pub fn run_cycles(&mut self, cycles: u64) {
         let end = self.sys.now + cycles;
         while self.sys.now < end {
-            self.step(end);
+            self.step_any(end);
+        }
+    }
+
+    #[inline]
+    fn step_any(&mut self, end: u64) {
+        match self.accuracy {
+            Accuracy::Cycle => self.step(end),
+            Accuracy::Fast => self.step_fast(end),
+        }
+    }
+
+    /// Current CPU timing model.
+    pub fn accuracy(&self) -> Accuracy {
+        self.accuracy
+    }
+
+    /// Switch the CPU timing model. Can be called at any time between
+    /// `run_*` calls: the pipeline is first stepped (cycle-accurately) until
+    /// no memory access or stall is in flight, then handed over at an
+    /// instruction boundary.
+    pub fn set_accuracy(&mut self, accuracy: Accuracy) {
+        if accuracy == self.accuracy {
+            return;
+        }
+        match accuracy {
+            Accuracy::Fast => {
+                while !self.cpu.pipeline_drained() {
+                    let end = self.sys.now + 1;
+                    self.step(end);
+                }
+                self.cpu.enter_fast();
+            }
+            Accuracy::Cycle => self.cpu.enter_cycle(),
+        }
+        self.accuracy = accuracy;
+    }
+
+    /// Fast mode counterpart of `step`: whole instructions, time advanced by
+    /// their cost (possibly overshooting `limit` / the next event a little).
+    fn step_fast(&mut self, end: u64) {
+        let limit = end.min(self.sys.next_event);
+        let cpu = &mut self.cpu;
+        let sys = &mut self.sys;
+        let mut phase = self.rsp_phase;
+        while sys.now < limit {
+            let c = cpu.step_instr(sys) as u64;
+            sys.now += c;
+            // 2 RSP cycles per 3 CPU cycles, remainder carried in `phase`.
+            let t = phase as u64 + 2 * c;
+            phase = (t % 3) as u32;
+            if !sys.rsp.idle() {
+                for _ in 0..t / 3 {
+                    sys.rsp_cycle();
+                }
+            }
+            if sys.mi.dirty {
+                break;
+            }
+            let k = cpu.fast_idle_budget(limit.saturating_sub(sys.now));
+            if k != 0 {
+                // (If the RSP ends the window on an odd cycle the loop is
+                // left half a period off: a 1-cycle inaccuracy.)
+                let done = rsp_only(sys, &mut phase, k);
+                cpu.skip_fast_idle(done);
+                sys.now += done;
+                if sys.mi.dirty {
+                    break;
+                }
+            }
+        }
+        self.rsp_phase = phase;
+        if self.sys.mi.dirty || self.sys.now >= self.sys.next_event {
+            self.service();
         }
     }
 
@@ -86,16 +173,55 @@ impl N64 {
         let cpu = &mut self.cpu;
         let sys = &mut self.sys;
         let mut phase = self.rsp_phase;
-        while sys.now < limit {
-            cpu.cycle(sys);
-            sys.now += 1;
-            phase += 2;
-            if phase >= 3 {
-                phase -= 3;
-                sys.rsp_cycle();
+        'outer: while sys.now < limit {
+            // Bulk paths. CPU cycles that cannot touch the bus or observe
+            // anything outside the CPU (pipeline stalls, a closed idle
+            // loop) are accounted for arithmetically; only the RSP is
+            // stepped through them, and it ends the window early by setting
+            // MI dirty (interrupt / RDP access) exactly as it would in the
+            // cycle-by-cycle loop. These are entered at the start of a
+            // window and whenever `Cpu::cycle` flags a stall / self-branch.
+            let stall = cpu.stall_cycles();
+            if stall > n64_cpu::BULK_STALL_MIN {
+                let k = (stall as u64).min(limit - sys.now);
+                let done = rsp_only(sys, &mut phase, k);
+                cpu.skip_stall(done);
+                sys.now += done;
+                if sys.mi.dirty {
+                    break;
+                }
+                continue;
             }
-            if sys.mi.dirty {
-                break;
+            if cpu.take_idle_flag() {
+                // A branch to itself just executed: run its delay slot
+                // normally, after which the branch is about to enter EX
+                // again and the idle-loop steady state can be checked.
+                let special = cycle_once(cpu, sys, &mut phase);
+                if sys.mi.dirty {
+                    break;
+                }
+                if special || sys.now >= limit {
+                    continue;
+                }
+                let k = cpu.idle_budget(limit - sys.now);
+                if k != 0 {
+                    let done = rsp_only(sys, &mut phase, k);
+                    cpu.skip_idle(sys, done);
+                    sys.now += done;
+                    if sys.mi.dirty {
+                        break;
+                    }
+                }
+                continue;
+            }
+            while sys.now < limit {
+                let special = cycle_once(cpu, sys, &mut phase);
+                if sys.mi.dirty {
+                    break 'outer;
+                }
+                if special {
+                    continue 'outer;
+                }
             }
         }
         self.rsp_phase = phase;
@@ -104,6 +230,7 @@ impl N64 {
         }
     }
 
+    #[inline(never)]
     fn service(&mut self) {
         let sys = &mut self.sys;
         sys.service_events();
@@ -192,6 +319,55 @@ impl N64 {
     pub fn rdram(&self) -> &[u8] {
         &self.sys.rdram
     }
+}
+
+/// One ordinary machine cycle: CPU, then the RSP on 2 of every 3 cycles.
+#[inline(always)]
+fn cycle_once(cpu: &mut Cpu, sys: &mut System, phase: &mut u32) -> bool {
+    let special = cpu.cycle(sys);
+    sys.now += 1;
+    *phase += 2;
+    if *phase >= 3 {
+        *phase -= 3;
+        if !sys.rsp.idle() {
+            sys.rsp_cycle();
+        }
+    }
+    special
+}
+
+/// Step only the RSP through the next `k` CPU cycles, during which the CPU
+/// is known not to interact with the rest of the machine. Stops after the
+/// cycle in which the RSP sets MI dirty. Returns the number of cycles run.
+#[inline(never)]
+fn rsp_only(sys: &mut System, phase: &mut u32, k: u64) -> u64 {
+    // The RSP ticks on CPU cycles where `phase + 2` reaches 3: on the next
+    // cycle if phase >= 1 (phase -= 1), otherwise on the one after (phase
+    // goes 0 -> 2 -> 1).
+    let mut j = 0;
+    while j < k {
+        if sys.rsp.idle() {
+            // Nothing can wake the RSP up within the window.
+            *phase = ((*phase as u64 + 2 * (k - j)) % 3) as u32;
+            return k;
+        }
+        if *phase == 0 {
+            if k - j < 2 {
+                *phase = 2;
+                return k;
+            }
+            j += 2;
+            *phase = 1;
+        } else {
+            j += 1;
+            *phase -= 1;
+        }
+        sys.rsp_cycle();
+        if sys.mi.dirty {
+            break;
+        }
+    }
+    j
 }
 
 #[cfg(test)]

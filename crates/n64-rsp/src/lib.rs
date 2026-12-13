@@ -147,7 +147,7 @@ impl Rsp {
 
     /// Advance by exactly one RSP clock cycle (62.5 MHz). No-op while halted,
     /// except for in-flight DMA progress.
-    #[inline]
+    #[inline(always)]
     pub fn cycle<H: RspHost>(&mut self, host: &mut H) {
         if self.dma_busy {
             self.dma_step(host);

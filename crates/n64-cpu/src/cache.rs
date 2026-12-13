@@ -34,7 +34,7 @@ fn tag_hit(line: u32, p: u32) -> bool {
 impl Cpu {
     /// Cached instruction fetch: returns the instruction word, filling the
     /// line from the bus on a miss.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn icache_fetch<B: Bus>(&mut self, bus: &mut B, paddr: u32, vaddr: u64) -> u32 {
         let idx = ((vaddr >> 5) & 511) as usize;
         if !tag_hit(self.itag[idx], paddr) {

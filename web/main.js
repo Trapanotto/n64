@@ -40,6 +40,7 @@ const ctx = canvas.getContext('2d');
 const fileInput = $('file');
 const pauseBtn = $('pause');
 const resetBtn = $('reset');
+const fastBox = $('fast');
 const msgEl = $('msg');
 const romNameEl = $('rom-name');
 const statFps = $('stat-fps');
@@ -354,3 +355,29 @@ window.addEventListener('gamepaddisconnected', () => setMsg('Gamepad getrennt.')
 
 canvas.width = 320;
 canvas.height = 240;
+
+// ------------------------------------------------------------ fast mode ---
+
+// Instruction-stepped CPU ("Schnellmodus"); on by default, remembered.
+const FAST_KEY = 'n64.fastMode';
+
+function storedFast() {
+  try {
+    return localStorage.getItem(FAST_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+function applyFast() {
+  try {
+    localStorage.setItem(FAST_KEY, fastBox.checked ? '1' : '0');
+  } catch {
+    // Storage unavailable (private mode): the setting just isn't kept.
+  }
+  worker.postMessage({ type: 'fast', on: fastBox.checked });
+}
+
+fastBox.checked = storedFast();
+fastBox.addEventListener('change', applyFast);
+applyFast();

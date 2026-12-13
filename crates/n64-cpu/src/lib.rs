@@ -30,6 +30,7 @@ use n64_common::Bus;
 mod cache;
 mod cop0;
 mod exec;
+mod fast;
 mod fpu;
 mod mem;
 #[cfg(test)]
@@ -66,6 +67,10 @@ pub mod cp0 {
     pub const TAGHI: usize = 29;
     pub const ERROREPC: usize = 30;
 }
+
+/// Stalls longer than this are worth handing to the caller's bulk path
+/// (see [`Cpu::cycle`]); shorter ones are cheaper to step.
+pub const BULK_STALL_MIN: u32 = 3;
 
 /// Fetch fault codes carried down the pipe.
 pub(crate) const FAULT_NONE: u8 = 0;
@@ -128,7 +133,19 @@ pub struct Cpu {
     pub(crate) rfex: RfEx,
     pub(crate) exdc: ExDc,
     pub(crate) stall: u32,
-    count_phase: bool,
+    /// Count is kept lazily: Count = count_base + cycles / 2 (it ticks on
+    /// every even cycle number).
+    count_base: u32,
+    /// Cycle number at which Count next reaches Compare.
+    compare_at: u64,
+    /// Total stalled cycles (Random only advances on unstalled ones).
+    stalled: u64,
+    /// Random is kept lazily: it was `rand_base` when the unstalled-cycle
+    /// count was `rand_adv0`.
+    rand_base: u64,
+    rand_adv0: u64,
+    /// Set when a taken branch targets itself (possible idle loop).
+    idle_flag: bool,
     pub(crate) irq_lines: u8,
     cycles: u64,
 }
@@ -162,7 +179,12 @@ impl Cpu {
             rfex: RfEx::default(),
             exdc: ExDc::default(),
             stall: 0,
-            count_phase: false,
+            count_base: 0,
+            compare_at: 0,
+            stalled: 0,
+            rand_base: 31,
+            rand_adv0: 0,
+            idle_flag: false,
             irq_lines: 0,
             cycles: 0,
         };
@@ -176,7 +198,6 @@ impl Cpu {
         self.hi = 0;
         self.lo = 0;
         self.cp0 = [0; 32];
-        self.cp0[cp0::RANDOM] = 31;
         self.cp0[cp0::STATUS] = 0x0040_0004; // BEV | ERL
         self.cp0[cp0::PRID] = 0x0B22;
         self.cp0[cp0::CONFIG] = 0x7006_E463;
@@ -189,13 +210,18 @@ impl Cpu {
         self.tlb_last = [0; 2];
         self.itag = [0; 512];
         self.dtag = [0; 512];
-        self.count_phase = false;
         self.cycles = 0;
+        self.stalled = 0;
+        self.rand_base = 31;
+        self.rand_adv0 = 0;
+        self.count_base = 0;
+        self.update_compare_at();
         self.flush(0xFFFF_FFFF_BFC0_0000);
     }
 
     fn flush(&mut self, pc: u64) {
         self.pc = pc;
+        self.idle_flag = false;
         self.icrf = IcRf::default();
         self.rfex = RfEx::default();
         self.exdc = ExDc::default();
@@ -203,31 +229,34 @@ impl Cpu {
     }
 
     /// Advance the pipeline by exactly one PClock cycle.
-    #[inline]
-    pub fn cycle<B: Bus>(&mut self, bus: &mut B) {
+    ///
+    /// Returns true when the pipeline is now stalled or has just executed a
+    /// branch to itself: a hint for the caller to try the bulk paths
+    /// ([`Cpu::skip_stall`], [`Cpu::idle_budget`]).
+    #[inline(always)]
+    pub fn cycle<B: Bus>(&mut self, bus: &mut B) -> bool {
         self.cycles += 1;
-        self.count_phase = !self.count_phase;
-        if !self.count_phase {
-            let c = (self.cp0[cp0::COUNT] as u32).wrapping_add(1);
-            self.cp0[cp0::COUNT] = c as u64;
-            if c == self.cp0[cp0::COMPARE] as u32 {
-                self.cp0[cp0::CAUSE] |= 0x8000;
-            }
+        // Count (lazy, see `count_base`) reaching Compare sets Cause.IP7.
+        if self.cycles == self.compare_at {
+            self.compare_hit();
         }
         if self.stall != 0 {
             self.stall -= 1;
-            return;
+            self.stalled += 1;
+            return false;
         }
         self.advance(bus);
+        self.stall > BULK_STALL_MIN || self.idle_flag
     }
 
+    /// Read and clear the self-branch hint (see [`Cpu::cycle`]).
     #[inline]
-    fn advance<B: Bus>(&mut self, bus: &mut B) {
-        // Random decrements once per pipeline cycle within [Wired, 31].
-        let wired = self.cp0[cp0::WIRED] as u32 & 63;
-        let r = self.cp0[cp0::RANDOM] as u32;
-        self.cp0[cp0::RANDOM] = if r == wired { 31 } else { r.wrapping_sub(1) & 63 } as u64;
+    pub fn take_idle_flag(&mut self) -> bool {
+        core::mem::take(&mut self.idle_flag)
+    }
 
+    #[inline(always)]
+    fn advance<B: Bus>(&mut self, bus: &mut B) {
         // DC
         if self.exdc.valid {
             let l = self.exdc;
@@ -261,10 +290,16 @@ impl Cpu {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn ic_stage(&mut self) {
         let pc = self.pc;
         self.pc = pc.wrapping_add(4);
+        self.icrf = self.ic_latch(pc);
+    }
+
+    /// IC stage work for a fetch at `pc`: alignment check and translation.
+    #[inline(always)]
+    pub(crate) fn ic_latch(&mut self, pc: u64) -> IcRf {
         let mut l = IcRf { valid: true, bd: false, cached: false, fault: FAULT_NONE, paddr: 0, pc };
         if pc & 3 != 0 {
             l.fault = cop0::TErr::AddrErr as u8;
@@ -279,10 +314,10 @@ impl Cpu {
                 Err(e) => l.fault = e as u8,
             }
         }
-        self.icrf = l;
+        l
     }
 
-    #[inline]
+    #[inline(always)]
     fn rf_stage<B: Bus>(&mut self, bus: &mut B, l: IcRf) {
         let mut out = RfEx { valid: true, bd: l.bd, fault: l.fault, inst: 0, pc: l.pc };
         if l.fault == FAULT_NONE {
@@ -291,7 +326,7 @@ impl Cpu {
         self.rfex = out;
     }
 
-    #[inline]
+    #[inline(always)]
     fn ex_stage(&mut self, l: RfEx) {
         if l.fault != FAULT_NONE {
             let e = cop0::TErr::from_u8(l.fault);
@@ -344,20 +379,32 @@ impl Cpu {
     /// Raw CP0 register access (used by HLE boot and debugging).
     /// Cause includes the current external interrupt lines (IP2..IP6).
     pub fn cp0_reg(&self, index: usize) -> u64 {
-        if index == cp0::CAUSE {
-            self.cause_with_lines()
-        } else {
-            self.cp0[index]
+        match index {
+            cp0::CAUSE => self.cause_with_lines(),
+            cp0::COUNT => self.count() as u64,
+            cp0::RANDOM => self.random(),
+            _ => self.cp0[index],
         }
     }
 
     /// Raw CP0 register write: no write masks or side effects (except that
     /// Cause IP2..IP6 always reflect the external lines).
     pub fn set_cp0_reg(&mut self, index: usize, value: u64) {
-        if index == cp0::CAUSE {
-            self.cp0[index] = value & !0x7C00;
-        } else {
-            self.cp0[index] = value;
+        match index {
+            cp0::CAUSE => self.cp0[index] = value & !0x7C00,
+            cp0::COUNT => self.set_count(value as u32),
+            cp0::RANDOM => self.set_random(value),
+            cp0::WIRED => {
+                // Re-base Random so far under the old Wired value.
+                let r = self.random();
+                self.set_random(r);
+                self.cp0[index] = value;
+            }
+            cp0::COMPARE => {
+                self.cp0[index] = value;
+                self.update_compare_at();
+            }
+            _ => self.cp0[index] = value,
         }
     }
 
@@ -433,9 +480,195 @@ impl Cpu {
         st & 7 == 1 && (st & self.cause_with_lines() & 0xFF00) != 0
     }
 
+    // ----- idle-loop fast-forward -----
+    //
+    // A `b .` / `j .` with a NOP delay slot, running from the I-cache, is a
+    // closed 2-cycle steady state: the only architectural state that changes
+    // is Count (and Cause.IP7 when it reaches Compare), Random and the cycle
+    // counter, and there are no bus accesses. Such cycles can therefore be
+    // accounted for arithmetically, which is exactly equivalent to stepping
+    // them one by one as long as no interrupt can be taken and Count does
+    // not reach Compare inside the skipped window.
+
+    /// Cheap pre-check: the instruction about to enter EX branches to itself.
+    #[inline]
+    pub fn idle_loop_hint(&self) -> bool {
+        let i = self.rfex.inst;
+        self.rfex.valid && (i & 0xFC00_FFFF == 0x1000_FFFF && (i >> 21) & 31 == (i >> 16) & 31 || i >> 26 == 2 && {
+            let pc = self.rfex.pc;
+            ((pc.wrapping_add(4) & !0x0FFF_FFFF) | ((i as u64 & 0x03FF_FFFF) << 2)) == pc
+        })
+    }
+
+    /// Number of cycles (even, at most `max`) that can be skipped with
+    /// [`Cpu::skip_idle`] from the current state; 0 if the pipeline is not
+    /// in the idle-loop steady state (branch in EX, its NOP delay slot in RF).
+    pub fn idle_budget(&mut self, max: u64) -> u64 {
+        let x = self.rfex.pc;
+        if !self.idle_loop_hint()
+            || self.stall != 0
+            || self.exdc.valid
+            || self.rfex.fault != FAULT_NONE
+            || self.rfex.bd
+            || !self.icrf.valid
+            || self.icrf.fault != FAULT_NONE
+            || self.icrf.bd
+            || !self.icrf.cached
+            || self.icrf.pc != x.wrapping_add(4)
+            || self.pc != x.wrapping_add(8)
+            || x & 0x1C == 0x1C
+            || self.interrupt_pending()
+        {
+            return 0;
+        }
+        // Both loop words must come from the I-cache (hits) with the same
+        // contents the pipeline holds: branch at X, NOP at X+4.
+        let Ok((pa, cached)) = self.translate(x, false, 0) else { return 0 };
+        if !cached {
+            return 0;
+        }
+        let pa = if self.reverse_endian() { pa ^ 4 } else { pa };
+        if self.icrf.paddr != pa.wrapping_add(4) || pa & 0x1C == 0x1C {
+            return 0;
+        }
+        let idx = ((x >> 5) & 511) as usize;
+        let tag = self.itag[idx];
+        if tag & 1 == 0 || tag & !0xFFF != pa & !0xFFF {
+            return 0;
+        }
+        let w = idx * 8 + ((pa >> 2) & 7) as usize;
+        if self.idata[w] != self.rfex.inst || self.idata[w + 1] != 0 {
+            return 0;
+        }
+        // Stop before the cycle at which Count reaches Compare.
+        (self.compare_at - self.cycles - 1).min(max) & !1
+    }
+
+    /// Fast-forward `k` cycles of the idle loop. `k` must not exceed the
+    /// value returned by [`Cpu::idle_budget`] for the current state.
+    pub fn skip_idle<B: Bus>(&mut self, bus: &mut B, k: u64) {
+        // Count and Random are derived from the cycle counters, so an even
+        // number of loop cycles (which returns the pipeline to the same
+        // state) only advances the counter.
+        self.cycles += k & !1;
+        if k & 1 != 0 {
+            self.cycle(bus);
+        }
+    }
+
+    /// Run `k` (<= [`Cpu::stall_cycles`]) stalled cycles at once, exactly as
+    /// `k` calls to [`Cpu::cycle`] would.
+    pub fn skip_stall(&mut self, k: u64) {
+        debug_assert!(k <= self.stall as u64);
+        self.cycles += k;
+        self.stalled += k;
+        self.stall -= k as u32;
+        if self.cycles >= self.compare_at {
+            self.compare_hit();
+        }
+    }
+
+    // ----- lazily maintained Count / Random -----
+
+    /// Count reached Compare: set IP7; the next match is 2^32 ticks later.
+    #[cold]
+    fn compare_hit(&mut self) {
+        self.cp0[cp0::CAUSE] |= 0x8000;
+        self.compare_at += 1 << 33;
+    }
+
+    #[inline]
+    pub(crate) fn count(&self) -> u32 {
+        self.count_base.wrapping_add((self.cycles >> 1) as u32)
+    }
+
+    pub(crate) fn set_count(&mut self, v: u32) {
+        self.count_base = v.wrapping_sub((self.cycles >> 1) as u32);
+        self.update_compare_at();
+    }
+
+    /// Recompute the cycle at which Count next becomes equal to Compare.
+    /// Count ticks at even cycle numbers; the tick of the current cycle (if
+    /// any) has already been compared.
+    pub(crate) fn update_compare_at(&mut self) {
+        let h_now = self.cycles >> 1;
+        let target = (self.cp0[cp0::COMPARE] as u32).wrapping_sub(self.count_base);
+        let delta = target.wrapping_sub(h_now as u32);
+        let delta = if delta == 0 { 1u64 << 32 } else { delta as u64 };
+        self.compare_at = 2 * (h_now + delta);
+    }
+
+    /// Unstalled pipeline cycles so far (Random decrements on each).
+    #[inline]
+    fn adv_cycles(&self) -> u64 {
+        self.cycles - self.stalled
+    }
+
+    pub(crate) fn random(&self) -> u64 {
+        let k = self.adv_cycles() - self.rand_adv0;
+        if k == 0 {
+            return self.rand_base;
+        }
+        random_after(self.rand_base as u32, self.cp0[cp0::WIRED] as u32 & 63, k) as u64
+    }
+
+    pub(crate) fn set_random(&mut self, v: u64) {
+        self.rand_base = v;
+        self.rand_adv0 = self.adv_cycles();
+    }
+
     #[inline]
     pub(crate) fn wgpr(&mut self, r: usize, v: u64) {
         self.gpr[r] = v;
         self.gpr[0] = 0;
+    }
+}
+
+/// CP0 Random after `k` pipeline cycles starting from `r` (it decrements
+/// once per cycle and wraps from Wired back to 31).
+fn random_after(mut r: u32, wired: u32, mut k: u64) -> u32 {
+    if wired <= r && r <= 31 {
+        // Common case: r cycles through [wired, 31].
+        let d = (r - wired) as u64;
+        if k <= d {
+            return r - k as u32;
+        }
+        return 31 - ((k - d - 1) % (32 - wired) as u64) as u32;
+    }
+    let step = |r: u32| if r == wired { 31 } else { r.wrapping_sub(1) & 63 };
+    // r is a 6-bit state of a deterministic map: after 64 steps it is on
+    // the map's cycle.
+    for _ in 0..64 {
+        if k == 0 {
+            return r;
+        }
+        r = step(r);
+        k -= 1;
+    }
+    let mut len = 1u64;
+    let mut x = step(r);
+    while x != r {
+        x = step(x);
+        len += 1;
+    }
+    for _ in 0..k % len {
+        r = step(r);
+    }
+    r
+}
+
+#[cfg(test)]
+mod random_tests {
+    #[test]
+    fn random_after_matches_stepping() {
+        for wired in 0..64u32 {
+            for r0 in 0..70u32 {
+                let mut r = r0;
+                for k in 0..300u64 {
+                    assert_eq!(super::random_after(r0, wired, k), r, "wired {wired} r0 {r0} k {k}");
+                    r = if r == wired { 31 } else { r.wrapping_sub(1) & 63 };
+                }
+            }
+        }
     }
 }

@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use n64_core::N64;
+use n64_core::{Accuracy, N64};
 
 /// NTSC N64 PClock frequency in Hz.
 const PCLOCK_HZ: f64 = 93_750_000.0;
@@ -19,10 +19,11 @@ struct Args {
     screenshot_every: Option<u64>,
     until_text: Option<String>,
     quiet: bool,
+    fast: bool,
 }
 
 fn usage() -> &'static str {
-    "usage: n64-cli <rom> [--frames N] [--screenshot out.png] [--screenshot-every K] [--until-text STR] [--quiet]"
+    "usage: n64-cli <rom> [--frames N] [--screenshot out.png] [--screenshot-every K] [--until-text STR] [--quiet] [--fast]"
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -34,6 +35,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         screenshot_every: None,
         until_text: None,
         quiet: false,
+        fast: false,
     };
     let mut i = 0;
     while i < argv.len() {
@@ -58,6 +60,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             }
             "--until-text" => args.until_text = Some(value("--until-text")?),
             "--quiet" => args.quiet = true,
+            "--fast" => args.fast = true,
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with("--") => return Err(format!("unknown option: {s}")),
             s => {
@@ -100,6 +103,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.fast {
+        n64.set_accuracy(Accuracy::Fast);
+    }
 
     let start = Instant::now();
     let mut accumulated: Vec<u8> = Vec::new();

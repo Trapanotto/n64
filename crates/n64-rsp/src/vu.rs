@@ -32,15 +32,13 @@ const fn gen_shuffle() -> [[u8; 8]; 16] {
 /// element `SHUFFLE[e][i]` of VT.
 pub static SHUFFLE: [[u8; 8]; 16] = gen_shuffle();
 
+const SAT_MID: u8 = 0;
+const SAT_LOW: u8 = 1;
+const SAT_UNS: u8 = 2;
+
 #[inline(always)]
 fn sclamp16(v: i32) -> u16 {
-    if v < -32768 {
-        0x8000
-    } else if v > 32767 {
-        0x7FFF
-    } else {
-        v as u16
-    }
+    v.clamp(-32768, 32767) as u16
 }
 
 #[inline(always)]
@@ -161,17 +159,48 @@ impl Vu {
         }
     }
 
-    /// Unsigned clamp of ACC[47:16] used by VMULU/VMACU.
+    /// Multiply(-accumulate) datapath: ACC = (ACC if `ACCUM`) + prod(i),
+    /// truncated to 48 bits; result lane clamped according to `MODE`.
     #[inline(always)]
-    fn usat(&self, i: usize) -> u16 {
-        let hm = ((self.acc_h[i] as i16 as i32) << 16) | self.acc_m[i] as i32;
-        if hm < 0 {
-            0
-        } else if hm > 0x7FFF {
-            0xFFFF
-        } else {
-            self.acc_m[i]
+    fn mac<const ACCUM: bool, const MODE: u8>(&mut self, prod: impl Fn(usize) -> i64) -> VReg {
+        let mut out = [0u16; 8];
+        for i in 0..8 {
+            let mut a = prod(i);
+            if ACCUM {
+                a += self.acc(i);
+            }
+            let h = (a >> 32) as u16;
+            let m = (a >> 16) as u16;
+            let l = a as u16;
+            self.acc_h[i] = h;
+            self.acc_m[i] = m;
+            self.acc_l[i] = l;
+            // ACC[47:16] as a signed 32-bit value.
+            let hm = ((h as i16 as i32) << 16) | m as i32;
+            out[i] = match MODE {
+                // In range: mid (== clamped value); else 0x8000 / 0x7FFF.
+                SAT_MID => hm.clamp(-32768, 32767) as u16,
+                SAT_LOW => {
+                    if hm < -32768 {
+                        0
+                    } else if hm > 32767 {
+                        0xFFFF
+                    } else {
+                        l
+                    }
+                }
+                _ => {
+                    if hm < 0 {
+                        0
+                    } else if hm > 0x7FFF {
+                        0xFFFF
+                    } else {
+                        m
+                    }
+                }
+            };
         }
+        out
     }
 
     pub fn vco(&self) -> u16 {
@@ -233,6 +262,7 @@ impl Vu {
     // ------------------------------------------------------- computational
 
     /// Execute a COP2 computational instruction (bit 25 set).
+    #[inline(always)]
     pub fn execute(&mut self, instr: u32) {
         let e = ((instr >> 21) & 15) as usize;
         let vt_i = ((instr >> 16) & 31) as usize;
@@ -241,72 +271,78 @@ impl Vu {
         let vs = self.vr[vs_i];
         let vt = self.vr[vt_i];
         let sh = &SHUFFLE[e];
-        let mut t = [0u16; 8];
-        for i in 0..8 {
-            t[i] = vt[sh[i] as usize];
-        }
+        let t: VReg = match e {
+            0 | 1 => vt,
+            8..=15 => [vt[e & 7]; 8],
+            _ => std::array::from_fn(|i| vt[sh[i] as usize]),
+        };
         let mut out = [0u16; 8];
 
+        // Multiply family: specialised per opcode (accumulate / clamp mode
+        // are compile-time constants of `mac`), branch-free per lane.
         match instr & 63 {
             // ---------------------------------------------------- multiply
-            0x00 | 0x01 => {
-                // VMULF / VMULU
-                let u = instr & 1 != 0;
-                for i in 0..8 {
-                    let p = (vs[i] as i16 as i64) * (t[i] as i16 as i64) * 2 + 0x8000;
-                    self.set_acc(i, p);
-                    out[i] = if u { self.usat(i) } else { self.sat(i, false, 0x8000, 0x7FFF) };
-                }
+            0x00 => {
+                // VMULF
+                self.vr[vd_i] =
+                    self.mac::<false, SAT_MID>(|i| (vs[i] as i16 as i64) * (t[i] as i16 as i64) * 2 + 0x8000);
+                return;
             }
-            0x08 | 0x09 => {
-                // VMACF / VMACU
-                let u = instr & 1 != 0;
-                for i in 0..8 {
-                    let p = (vs[i] as i16 as i64) * (t[i] as i16 as i64) * 2;
-                    let a = self.acc(i) + p;
-                    self.set_acc(i, a);
-                    out[i] = if u { self.usat(i) } else { self.sat(i, false, 0x8000, 0x7FFF) };
-                }
+            0x01 => {
+                // VMULU
+                self.vr[vd_i] =
+                    self.mac::<false, SAT_UNS>(|i| (vs[i] as i16 as i64) * (t[i] as i16 as i64) * 2 + 0x8000);
+                return;
             }
-            0x04 | 0x0C => {
-                // VMUDL / VMADL
-                let accum = instr & 8 != 0;
-                for i in 0..8 {
-                    let p = ((vs[i] as u32 * t[i] as u32) >> 16) as i64;
-                    let a = if accum { self.acc(i) + p } else { p };
-                    self.set_acc(i, a);
-                    out[i] = self.sat(i, true, 0, 0xFFFF);
-                }
+            0x08 => {
+                // VMACF
+                self.vr[vd_i] = self.mac::<true, SAT_MID>(|i| (vs[i] as i16 as i64) * (t[i] as i16 as i64) * 2);
+                return;
             }
-            0x05 | 0x0D => {
-                // VMUDM / VMADM
-                let accum = instr & 8 != 0;
-                for i in 0..8 {
-                    let p = (vs[i] as i16 as i64) * (t[i] as i64);
-                    let a = if accum { self.acc(i) + p } else { p };
-                    self.set_acc(i, a);
-                    out[i] = self.sat(i, false, 0x8000, 0x7FFF);
-                }
+            0x09 => {
+                // VMACU
+                self.vr[vd_i] = self.mac::<true, SAT_UNS>(|i| (vs[i] as i16 as i64) * (t[i] as i16 as i64) * 2);
+                return;
             }
-            0x06 | 0x0E => {
-                // VMUDN / VMADN
-                let accum = instr & 8 != 0;
-                for i in 0..8 {
-                    let p = (vs[i] as i64) * (t[i] as i16 as i64);
-                    let a = if accum { self.acc(i) + p } else { p };
-                    self.set_acc(i, a);
-                    out[i] = self.sat(i, true, 0, 0xFFFF);
-                }
+            0x04 => {
+                // VMUDL
+                self.vr[vd_i] = self.mac::<false, SAT_LOW>(|i| ((vs[i] as u32 * t[i] as u32) >> 16) as i64);
+                return;
             }
-            0x07 | 0x0F => {
-                // VMUDH / VMADH
-                let accum = instr & 8 != 0;
-                for i in 0..8 {
-                    let p = ((vs[i] as i16 as i64) * (t[i] as i16 as i64)) << 16;
-                    let a = if accum { self.acc(i) + p } else { p };
-                    self.set_acc(i, a);
-                    out[i] = self.sat(i, false, 0x8000, 0x7FFF);
-                }
+            0x0C => {
+                // VMADL
+                self.vr[vd_i] = self.mac::<true, SAT_LOW>(|i| ((vs[i] as u32 * t[i] as u32) >> 16) as i64);
+                return;
+            }
+            0x05 => {
+                // VMUDM
+                self.vr[vd_i] = self.mac::<false, SAT_MID>(|i| (vs[i] as i16 as i64) * (t[i] as i64));
+                return;
+            }
+            0x0D => {
+                // VMADM
+                self.vr[vd_i] = self.mac::<true, SAT_MID>(|i| (vs[i] as i16 as i64) * (t[i] as i64));
+                return;
+            }
+            0x06 => {
+                // VMUDN
+                self.vr[vd_i] = self.mac::<false, SAT_LOW>(|i| (vs[i] as i64) * (t[i] as i16 as i64));
+                return;
+            }
+            0x0E => {
+                // VMADN
+                self.vr[vd_i] = self.mac::<true, SAT_LOW>(|i| (vs[i] as i64) * (t[i] as i16 as i64));
+                return;
+            }
+            0x07 => {
+                // VMUDH
+                self.vr[vd_i] = self.mac::<false, SAT_MID>(|i| ((vs[i] as i16 as i64) * (t[i] as i16 as i64)) << 16);
+                return;
+            }
+            0x0F => {
+                // VMADH
+                self.vr[vd_i] = self.mac::<true, SAT_MID>(|i| ((vs[i] as i16 as i64) * (t[i] as i16 as i64)) << 16);
+                return;
             }
             0x03 => {
                 // VMULQ
@@ -569,20 +605,29 @@ impl Vu {
                 self.vco_ne = [false; 8];
             }
             // ------------------------------------------------------ logical
-            0x28..=0x2D => {
-                let f = instr & 63;
-                for i in 0..8 {
-                    let r = match f {
-                        0x28 => vs[i] & t[i],
-                        0x29 => !(vs[i] & t[i]),
-                        0x2A => vs[i] | t[i],
-                        0x2B => !(vs[i] | t[i]),
-                        0x2C => vs[i] ^ t[i],
-                        _ => !(vs[i] ^ t[i]),
-                    };
-                    self.acc_l[i] = r;
-                    out[i] = r;
-                }
+            0x28 => {
+                out = std::array::from_fn(|i| vs[i] & t[i]);
+                self.acc_l = out;
+            }
+            0x29 => {
+                out = std::array::from_fn(|i| !(vs[i] & t[i]));
+                self.acc_l = out;
+            }
+            0x2A => {
+                out = std::array::from_fn(|i| vs[i] | t[i]);
+                self.acc_l = out;
+            }
+            0x2B => {
+                out = std::array::from_fn(|i| !(vs[i] | t[i]));
+                self.acc_l = out;
+            }
+            0x2C => {
+                out = std::array::from_fn(|i| vs[i] ^ t[i]);
+                self.acc_l = out;
+            }
+            0x2D => {
+                out = std::array::from_fn(|i| !(vs[i] ^ t[i]));
+                self.acc_l = out;
             }
             // ------------------------------------------------------ divide
             0x30 | 0x31 | 0x34 | 0x35 => {
@@ -662,6 +707,7 @@ impl Vu {
     // ------------------------------------------------------- loads/stores
 
     /// LWC2. `base` is the value of GPR rs; `dmem` is the 4 KiB DMEM.
+    #[inline(always)]
     pub fn load(&mut self, instr: u32, base: u32, dmem: &[u8]) {
         let vt = ((instr >> 16) & 31) as usize;
         let op = (instr >> 11) & 31;
@@ -682,6 +728,15 @@ impl Vu {
             4 => {
                 // LQV
                 let mut addr = base.wrapping_add((off << 4) as u32);
+                if e == 0 && addr & 15 == 0 {
+                    // Aligned full-register load.
+                    let a = (addr & 0xFF0) as usize;
+                    let r = &mut self.vr[vt];
+                    for (i, x) in r.iter_mut().enumerate() {
+                        *x = u16::from_be_bytes([dmem[a + 2 * i], dmem[a + 2 * i + 1]]);
+                    }
+                    return;
+                }
                 let end = (16 + e - (addr & 15) as usize).min(16);
                 for b in e..end {
                     self.set_byte(vt, b, rd(addr));
@@ -770,6 +825,7 @@ impl Vu {
     }
 
     /// SWC2. `base` is the value of GPR rs; `dmem` is the 4 KiB DMEM.
+    #[inline(always)]
     pub fn store(&self, instr: u32, base: u32, dmem: &mut [u8]) {
         let vt = ((instr >> 16) & 31) as usize;
         let op = (instr >> 11) & 31;
@@ -789,6 +845,14 @@ impl Vu {
             4 => {
                 // SQV
                 let mut addr = base.wrapping_add((off << 4) as u32);
+                if e == 0 && addr & 15 == 0 {
+                    // Aligned full-register store.
+                    let a = (addr & 0xFF0) as usize;
+                    for (i, x) in self.vr[vt].iter().enumerate() {
+                        dmem[a + 2 * i..a + 2 * i + 2].copy_from_slice(&x.to_be_bytes());
+                    }
+                    return;
+                }
                 let end = e + 16 - (addr & 15) as usize;
                 for b in e..end {
                     wr(addr, self.byte(vt, b & 15));
