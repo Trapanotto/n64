@@ -47,6 +47,14 @@ pub struct Host<'a> {
     pub rdram: &'a mut [u8],
     pub rdp: &'a mut Rdp,
     pub mi: &'a mut Mi,
+    /// Current time in CPU cycles (for RDP counters).
+    pub now: u64,
+}
+
+/// RCP clock cycles (62.5 MHz) elapsed after `cpu_cycles` CPU cycles (93.75 MHz).
+#[inline]
+pub fn rcp_time(cpu_cycles: u64) -> u64 {
+    cpu_cycles * 2 / 3
 }
 
 impl RspHost for Host<'_> {
@@ -55,9 +63,11 @@ impl RspHost for Host<'_> {
         self.rdram
     }
     fn dpc_read(&mut self, reg: usize) -> u32 {
+        self.rdp.set_time(rcp_time(self.now));
         self.rdp.read_reg(reg)
     }
     fn dpc_write(&mut self, reg: usize, value: u32) {
+        self.rdp.set_time(rcp_time(self.now));
         self.rdp.write_reg(reg, value);
         self.mi.dirty = true;
     }
@@ -147,6 +157,7 @@ impl System {
 
     /// Run the RDP if commands are pending; raise the DP interrupt on SYNC_FULL.
     pub fn run_rdp(&mut self) {
+        self.rdp.set_time(rcp_time(self.now));
         if self.rdp.pending() && self.rdp.run(&mut self.rdram, &self.rsp.mem()[..0x1000]) {
             self.mi.raise(MI_INTR_DP);
         }
@@ -155,7 +166,15 @@ impl System {
     /// One RSP clock.
     #[inline]
     pub fn rsp_cycle(&mut self) {
-        let mut host = Host { rdram: &mut self.rdram, rdp: &mut self.rdp, mi: &mut self.mi };
+        let mut host = Host { rdram: &mut self.rdram, rdp: &mut self.rdp, mi: &mut self.mi, now: self.now };
+        self.rsp.cycle(&mut host);
+    }
+
+    /// One RSP clock at CPU time `now` (when `self.now` lags behind, as in
+    /// bulk RSP-only stepping).
+    #[inline]
+    pub fn rsp_cycle_at(&mut self, now: u64) {
+        let mut host = Host { rdram: &mut self.rdram, rdp: &mut self.rdp, mi: &mut self.mi, now };
         self.rsp.cycle(&mut host);
     }
 
@@ -169,13 +188,13 @@ impl System {
 
     fn sp_read(&mut self, reg: usize) -> u32 {
         self.mi.dirty = true;
-        let mut host = Host { rdram: &mut self.rdram, rdp: &mut self.rdp, mi: &mut self.mi };
+        let mut host = Host { rdram: &mut self.rdram, rdp: &mut self.rdp, mi: &mut self.mi, now: self.now };
         self.rsp.read_reg(reg, &mut host)
     }
 
     fn sp_write(&mut self, reg: usize, v: u32) {
         self.mi.dirty = true;
-        let mut host = Host { rdram: &mut self.rdram, rdp: &mut self.rdp, mi: &mut self.mi };
+        let mut host = Host { rdram: &mut self.rdram, rdp: &mut self.rdp, mi: &mut self.mi, now: self.now };
         self.rsp.write_reg(reg, v, &mut host);
     }
 
@@ -200,6 +219,7 @@ impl System {
             },
             0x41 => {
                 if a & 0xFFFFF < 0x20 {
+                    self.rdp.set_time(rcp_time(self.now));
                     self.rdp.read_reg(((a >> 2) & 7) as usize)
                 } else {
                     0
@@ -267,6 +287,7 @@ impl System {
             },
             0x41 => {
                 if a & 0xFFFFF < 0x20 {
+                    self.rdp.set_time(rcp_time(self.now));
                     self.rdp.write_reg(((a >> 2) & 7) as usize, v);
                     self.mi.dirty = true;
                 }

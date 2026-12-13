@@ -23,6 +23,54 @@ pub struct Pi {
 /// CPU cycles a single-word CPU write keeps the PI bus busy.
 pub const PI_WRITE_CYCLES: u64 = 200;
 
+/// Duration in RCP clocks of a PI DMA of `len` bytes at cart address `cart`,
+/// with the domain timing registers `dom` = [LAT, PWD, PGS, RLS].
+///
+/// Model (same as ares, which derives it from hardware-measured traces of
+/// rasky's n64_pi_dma_test): the bus transfer is split into PGS pages
+/// (2^(PGS+2) bytes); each page costs an address phase of 14 + LAT + 1 clocks
+/// (ALE_H/ALE_L ≥ 14 clocks per new address, n64brew), each 16-bit word
+/// PWD + 1 + RLS + 1 clocks, and each full 128-byte buffer 28 clocks
+/// (partial buffers 1 clock per byte) for the RDRAM write.
+///
+/// OoT's rspboot checks how many iterations IPL3's RSP semaphore loop ran
+/// during IPL3's 1 MiB PI DMA (a ±0.5% window), so this must be close to
+/// the hardware.
+pub fn pi_dma_rcp_cycles(dom: &[u32], cart: u32, len: u64) -> u64 {
+    let (lat, pwd, pgs, rls) = (dom[0] as u64, dom[1] as u64, dom[2] as u64, dom[3] as u64);
+    let len = ((len.max(1) - 1) | 1) + 1;
+    let shift = pgs + 2;
+    let page = 1u64 << shift;
+    let mask = page - 1;
+    let first = cart as u64;
+    let last = first + len - 2;
+    let (fp, lp) = (first >> shift, last >> shift);
+    let pages = lp - fp + 1;
+    let (mut buffers, mut partial) = (0u64, 0u64);
+    if fp == lp {
+        if len == 128 {
+            buffers = 1;
+        } else {
+            partial = len;
+        }
+    } else {
+        if first & mask == 0 {
+            buffers += 1;
+        } else {
+            partial += page - (first & mask);
+        }
+        if (last + 2) & mask == 0 {
+            buffers += 1;
+        } else {
+            partial += (last & mask) + 2;
+        }
+        if fp + 1 < lp {
+            buffers += (pages - 2) * page / 128;
+        }
+    }
+    (14 + lat + 1) * pages + (pwd + 1 + rls + 1) * len / 2 + buffers * 28 + partial
+}
+
 impl Pi {
     pub fn new() -> Self {
         Self {
@@ -146,9 +194,8 @@ impl System {
     /// RDRAM -> cart (PI_RD_LEN; only SRAM is writable, ROM writes are dropped).
     ///
     /// Data moves instantly at start; only the completion (busy bit + MI PI
-    /// interrupt) is delayed. Duration in CPU cycles, from the domain timing
-    /// registers: (LAT + 2 + (len / 2) * (PWD + RLS + 2)) RCP clocks * 3 / 2
-    /// (about 5-6 MB/s at the default timings). PGS page bursts are ignored.
+    /// interrupt) is delayed, by [`pi_dma_rcp_cycles`] RCP clocks (* 3 / 2
+    /// CPU cycles).
     /// Alignment quirks (first-block shortening for unaligned DRAM addresses)
     /// are not modelled; odd lengths are copied exactly and the post-DMA
     /// addresses are rounded up.
@@ -173,8 +220,7 @@ impl System {
             self.pi.wr_len = 0x7F;
         }
         let d = if cart >= 0x1000_0000 { 0 } else { 4 };
-        let (lat, pwd, rls) = (self.pi.dom[d] as u64, self.pi.dom[d + 1] as u64, self.pi.dom[d + 3] as u64);
-        let rcp = lat + 2 + (len as u64 / 2) * (pwd + rls + 2);
+        let rcp = pi_dma_rcp_cycles(&self.pi.dom[d..d + 4], cart, len as u64);
         self.pi.busy = true;
         self.ev[EV_PI] = self.now + (rcp * 3 / 2).max(1);
     }
@@ -229,5 +275,25 @@ impl System {
         self.ev[EV_PI] = NEVER;
         self.pi.busy = false;
         self.mi.raise(MI_INTR_PI);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pi_dma_rcp_cycles;
+
+    #[test]
+    fn pi_dma_duration() {
+        // Retail ROM timings: LAT 0x40, PWD 0x12, PGS 7 (512-byte pages), RLS 3.
+        let dom = [0x40, 0x12, 7, 3];
+        // One 128-byte buffer: address phase + 64 words + 1 buffer.
+        assert_eq!(pi_dma_rcp_cycles(&dom, 0x1000_1000, 128), 79 + 64 * 23 + 28);
+        // IPL3's 1 MiB boot load.
+        // (As in ares, the full first and last pages count one buffer each.)
+        assert_eq!(pi_dma_rcp_cycles(&dom, 0x1000_1000, 0x10_0000), 2048 * (79 + 256 * 23) + (2 + 2046 * 4) * 28);
+        // Small transfer within a page: partial bytes cost 1 clock each.
+        assert_eq!(pi_dma_rcp_cycles(&dom, 0x1000_1000, 8), 79 + 4 * 23 + 8);
+        // Unaligned transfer crossing one page boundary.
+        assert_eq!(pi_dma_rcp_cycles(&dom, 0x1000_11F0, 0x20), 2 * 79 + 16 * 23 + 0x20);
     }
 }

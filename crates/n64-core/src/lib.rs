@@ -362,7 +362,8 @@ fn rsp_only(sys: &mut System, phase: &mut u32, k: u64) -> u64 {
             j += 1;
             *phase -= 1;
         }
-        sys.rsp_cycle();
+        let t = sys.now + j;
+        sys.rsp_cycle_at(t);
         if sys.mi.dirty {
             break;
         }

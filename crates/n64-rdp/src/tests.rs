@@ -708,12 +708,45 @@ fn dpc_status_and_registers() {
     assert!(st & (STATUS_FREEZE | STATUS_FLUSH | STATUS_END_VALID) == 0);
 
     // Counters advance and clear.
+    h.rdp.set_time(1_000_000);
     assert!(h.rdp.read_reg(DPC_CLOCK) > 0);
     assert!(h.rdp.read_reg(DPC_BUFBUSY) > 0);
     h.rdp.write_reg(DPC_STATUS, WSTATUS_CLR_CLOCK_CTR | WSTATUS_CLR_CMD_CTR | WSTATUS_CLR_PIPE_CTR | WSTATUS_CLR_TMEM_CTR);
     for reg in [DPC_CLOCK, DPC_BUFBUSY, DPC_PIPEBUSY, DPC_TMEM] {
         assert_eq!(h.rdp.read_reg(reg), 0);
     }
+}
+
+#[test]
+fn dpc_clock_counts_rcp_time_while_busy() {
+    let mut h = H::new();
+    // Idle at power-on: the clock does not run.
+    h.rdp.set_time(500);
+    assert_eq!(h.rdp.read_reg(DPC_CLOCK), 0);
+    // Submitting work at t=1000 starts it; SYNC_FULL stops it at the
+    // modelled completion time.
+    h.rdp.set_time(1000);
+    let mut c = setup16();
+    c.extend([other_modes(3, 0, 0), fill_color(0), fill_rect(0, 0, 64 << 2, 64 << 2), SYNC_FULL]);
+    h.exec(&c);
+    assert_eq!(h.rdp.read_reg(DPC_CLOCK), 0);
+    h.rdp.set_time(1001);
+    assert_eq!(h.rdp.read_reg(DPC_CLOCK), 1);
+    h.rdp.set_time(50_000_000);
+    let total = h.rdp.read_reg(DPC_CLOCK);
+    assert!(total > 1 && total < 1_000_000, "{total}");
+    h.rdp.set_time(60_000_000);
+    assert_eq!(h.rdp.read_reg(DPC_CLOCK), total);
+    // A new submission resumes counting from the stopped value.
+    h.exec(&[SYNC_FULL]);
+    h.rdp.set_time(60_000_000 + 1);
+    assert_eq!(h.rdp.read_reg(DPC_CLOCK), total + 1);
+    // CLR_CLOCK_CTR resets it.
+    h.rdp.set_time(70_000_000);
+    h.rdp.write_reg(DPC_STATUS, WSTATUS_CLR_CLOCK_CTR);
+    assert_eq!(h.rdp.read_reg(DPC_CLOCK), 0);
+    h.rdp.set_time(80_000_000);
+    assert_eq!(h.rdp.read_reg(DPC_CLOCK), 0);
 }
 
 #[test]

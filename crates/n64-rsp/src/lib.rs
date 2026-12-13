@@ -4,10 +4,17 @@
 //! the fixed contract used by `n64-core`.
 //!
 //! # Timing model
-//! * One instruction retires per [`Rsp::cycle`] call.
+//! * At most one instruction retires per [`Rsp::cycle`] call (dual issue of
+//!   SU+VU pairs is NOT modelled).
 //! * A scalar load (LB/LH/LW/LBU/LHU/LWU) or a move from a coprocessor
-//!   (MFC0/MFC2/CFC2) followed immediately by an instruction that reads the
-//!   destination GPR costs one extra stall cycle.
+//!   (MFC0/MFC2/CFC2) has a 3-cycle result latency: an instruction reading the
+//!   destination GPR right after it stalls 2 cycles, one instruction later
+//!   1 cycle (n64brew "RSP CPU pipeline"; same rule as ares).
+//! * A jump or taken branch costs one bubble after its delay slot (branch +
+//!   delay slot = 3 cycles).
+//!   IPL3's semaphore wait loop depends on this timing: with the faster
+//!   model its timeout expired before the CPU's 1 MiB PI DMA finished, which
+//!   made the OoT/6105 anti-piracy check fail.
 //! * Branches have one delay slot; a branch in a delay slot behaves like the
 //!   pipelined hardware: the first branch target executes for exactly one
 //!   instruction, then control transfers to the second target.
@@ -107,6 +114,12 @@ pub struct Rsp {
 
     /// GPR written by the previous instruction with load latency (0 = none).
     load_reg: u8,
+    /// GPR written with load latency by the instruction before that (0 = none).
+    load_reg2: u8,
+    /// Pending bubble cycles (taken-branch penalty).
+    stall: u8,
+    /// The previous instruction was a jump or taken branch.
+    after_jump: bool,
     /// Total RSP cycles executed while running (statistics/debug).
     cycles: u64,
 }
@@ -137,6 +150,9 @@ impl Rsp {
             dma_full: false,
             dma_timer: 0,
             load_reg: 0,
+            load_reg2: 0,
+            stall: 0,
+            after_jump: false,
             cycles: 0,
         }
     }
@@ -161,19 +177,32 @@ impl Rsp {
             return;
         }
         self.cycles += 1;
-        let instr = self.fetch(self.pc);
-        if self.load_reg != 0 {
-            let r = self.load_reg as u32;
+        if self.stall > 0 {
+            // Branch bubble.
+            self.stall -= 1;
+            self.load_reg2 = self.load_reg;
             self.load_reg = 0;
-            if reads_gpr(instr, r) {
-                // Load-use interlock: one bubble.
-                return;
-            }
+            return;
         }
+        let instr = self.fetch(self.pc);
+        let hazard = (self.load_reg != 0 && reads_gpr(instr, self.load_reg as u32))
+            || (self.load_reg2 != 0 && reads_gpr(instr, self.load_reg2 as u32));
+        // Age the load-latency history by one cycle.
+        self.load_reg2 = self.load_reg;
+        self.load_reg = 0;
+        if hazard {
+            // Load-use interlock: one bubble, re-check next cycle.
+            return;
+        }
+        let delay_slot = self.after_jump;
+        self.after_jump = false;
         let cur = self.pc;
         self.pc = self.next_pc;
         self.next_pc = (self.next_pc + 4) & 0xFFC;
         self.execute(instr, cur, host);
+        if delay_slot {
+            self.stall = 1;
+        }
         if self.sstep {
             self.halted = true;
         }
@@ -244,6 +273,9 @@ impl Rsp {
         self.pc = value & 0xFFC;
         self.next_pc = (self.pc + 4) & 0xFFC;
         self.load_reg = 0;
+        self.load_reg2 = 0;
+        self.stall = 0;
+        self.after_jump = false;
     }
 
     pub fn halted(&self) -> bool {
@@ -459,6 +491,7 @@ impl Rsp {
     #[inline(always)]
     fn branch_if(&mut self, cond: bool, cur: u32, instr: u32) {
         if cond {
+            self.after_jump = true;
             self.next_pc = (cur + 4).wrapping_add(((instr as i16 as i32) << 2) as u32) & 0xFFC;
         }
     }
@@ -500,10 +533,12 @@ impl Rsp {
                     0x06 => t >> (s & 31),
                     0x07 => ((t as i32) >> (s & 31)) as u32,
                     0x08 => {
+                        self.after_jump = true;
                         self.next_pc = s & 0xFFC;
                         return;
                     }
                     0x09 => {
+                        self.after_jump = true;
                         self.next_pc = s & 0xFFC;
                         link
                     }
@@ -543,9 +578,13 @@ impl Rsp {
                 };
                 self.branch_if(cond, cur, instr);
             }
-            0x02 => self.next_pc = (instr << 2) & 0xFFC,
+            0x02 => {
+                self.after_jump = true;
+                self.next_pc = (instr << 2) & 0xFFC;
+            }
             0x03 => {
                 self.gpr[31] = link;
+                self.after_jump = true;
                 self.next_pc = (instr << 2) & 0xFFC;
             }
             0x04 => self.branch_if(s == t, cur, instr),

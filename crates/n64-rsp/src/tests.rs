@@ -281,14 +281,30 @@ fn scalar_load_store_wrap() {
 #[test]
 fn load_use_stall() {
     let (mut rsp, mut h) = setup();
-    // lw; dependent addu; break -> 3 instructions + 1 stall
-    assert_eq!(exec(&mut rsp, &mut h, &[lw(1, 0, 0), addu(2, 1, 1)]), 4);
+    // Results have a 3-cycle latency.
+    // lw; dependent addu; break -> 3 instructions + 2 stalls
+    assert_eq!(exec(&mut rsp, &mut h, &[lw(1, 0, 0), addu(2, 1, 1)]), 5);
     // lw; independent; break -> 3
     assert_eq!(exec(&mut rsp, &mut h, &[lw(1, 0, 0), addu(2, 3, 3)]), 3);
-    // lw; nop; dependent -> 4, no stall
-    assert_eq!(exec(&mut rsp, &mut h, &[lw(1, 0, 0), NOP, addu(2, 1, 1)]), 4);
+    // lw; nop; dependent -> 4 + 1 stall
+    assert_eq!(exec(&mut rsp, &mut h, &[lw(1, 0, 0), NOP, addu(2, 1, 1)]), 5);
+    // lw; nop; nop; dependent -> 5, no stall
+    assert_eq!(exec(&mut rsp, &mut h, &[lw(1, 0, 0), NOP, NOP, addu(2, 1, 1)]), 5);
     // mfc0 also has the latency
-    assert_eq!(exec(&mut rsp, &mut h, &[mfc0(1, 4), sw(1, 0, 0)]), 4);
+    assert_eq!(exec(&mut rsp, &mut h, &[mfc0(1, 4), sw(1, 0, 0)]), 5);
+}
+
+#[test]
+fn taken_branch_bubble() {
+    let (mut rsp, mut h) = setup();
+    // beq taken to the BREAK at 0x10: beq, delay slot, bubble, break
+    assert_eq!(exec(&mut rsp, &mut h, &[beq(0, 0, 3), NOP, NOP, NOP]), 4);
+    // not taken: 5 instructions, no bubble
+    assert_eq!(exec(&mut rsp, &mut h, &[bne(0, 0, 3), NOP, NOP, NOP]), 5);
+    // jump: same penalty as a taken branch
+    assert_eq!(exec(&mut rsp, &mut h, &[j(0x10), NOP, NOP, NOP]), 4);
+    // taken to the fall-through address still pays the bubble
+    assert_eq!(exec(&mut rsp, &mut h, &[beq(0, 0, 1), NOP]), 4);
 }
 
 // ------------------------------------------------- status / break / sstep

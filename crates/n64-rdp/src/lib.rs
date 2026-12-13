@@ -215,7 +215,15 @@ pub struct Rdp {
     end: u32,
     current: u32,
     status: u32,
-    clock: u32,
+    /// DPC_CLOCK: counts RCP clock cycles in [clk_t0, clk_end), starting
+    /// from clk_base (see `clock_value`).
+    clk_base: u32,
+    clk_t0: u64,
+    clk_end: u64,
+    /// Current time in RCP clock cycles, supplied by the owner (`set_time`).
+    now: u64,
+    /// RCP time at which the work submitted so far is modelled to be done.
+    busy_until: u64,
     bufbusy: u32,
     pipebusy: u32,
     tmem_ctr: u32,
@@ -286,7 +294,11 @@ impl Rdp {
             end: 0,
             current: 0,
             status: STATUS_CBUF_READY,
-            clock: 0,
+            clk_base: 0,
+            clk_t0: 0,
+            clk_end: 0,
+            now: 0,
+            busy_until: 0,
             bufbusy: 0,
             pipebusy: 0,
             tmem_ctr: 0,
@@ -334,7 +346,7 @@ impl Rdp {
             DPC_END => self.end,
             DPC_CURRENT => self.current,
             DPC_STATUS => self.status,
-            DPC_CLOCK => self.clock,
+            DPC_CLOCK => self.clock_value(),
             DPC_BUFBUSY => self.bufbusy,
             DPC_PIPEBUSY => self.pipebusy,
             _ => self.tmem_ctr,
@@ -364,6 +376,7 @@ impl Rdp {
                 // by `run`, so there is never a second buffer waiting
                 // (END_VALID stays clear).
                 self.status |= STATUS_START_GCLK | STATUS_PIPE_BUSY;
+                self.start_clock();
             }
             DPC_STATUS => self.write_status(value),
             _ => {}
@@ -399,11 +412,43 @@ impl Rdp {
             self.bufbusy = 0;
         }
         if v & WSTATUS_CLR_CLOCK_CTR != 0 {
-            self.clock = 0;
+            self.clk_base = 0;
+            self.clk_t0 = self.now;
         }
     }
 
     /// True if there are unprocessed commands between CURRENT and END.
+    /// Set the current time in RCP clock cycles (62.5 MHz; 2 per 3 CPU
+    /// cycles). Call before register accesses and `run` so that DPC_CLOCK
+    /// can count real time. Time must not go backwards.
+    #[inline]
+    pub fn set_time(&mut self, rcp_cycles: u64) {
+        self.now = rcp_cycles;
+    }
+
+    /// DPC_CLOCK at the current time: a 24-bit count of RCP cycles during
+    /// which the RDP clock ran (from the END write that started a transfer
+    /// until the modelled completion of the following SYNC_FULL).
+    fn clock_value(&self) -> u32 {
+        let t = self.now.min(self.clk_end);
+        (self.clk_base as u64).wrapping_add(t.saturating_sub(self.clk_t0)) as u32 & 0xFF_FFFF
+    }
+
+    fn start_clock(&mut self) {
+        if self.now >= self.clk_end {
+            self.clk_base = self.clock_value();
+            self.clk_t0 = self.now;
+        }
+        self.clk_end = u64::MAX;
+    }
+
+    fn stop_clock(&mut self) {
+        if self.clk_end == u64::MAX {
+            let done = self.busy_until.max(self.now) + self.work as u64;
+            self.clk_end = done.max(self.clk_t0);
+        }
+    }
+
     pub fn pending(&self) -> bool {
         self.status & STATUS_FREEZE == 0 && self.current != self.end
     }
@@ -454,6 +499,7 @@ impl Rdp {
         let mut irq = false;
         if self.current < self.end {
             self.status |= STATUS_START_GCLK | STATUS_CMD_BUSY | STATUS_PIPE_BUSY;
+            self.start_clock();
         }
         self.work = 0;
         while self.current < self.end {
@@ -481,7 +527,7 @@ impl Rdp {
             self.status &= !STATUS_CMD_BUSY;
         }
         let w = self.work;
-        self.clock = (self.clock.wrapping_add(w)) & 0xFF_FFFF;
+        self.busy_until = self.busy_until.max(self.now) + w as u64;
         self.pipebusy = (self.pipebusy.wrapping_add(w)) & 0xFF_FFFF;
         irq
     }
@@ -496,6 +542,9 @@ impl Rdp {
             0x26 => self.status &= !STATUS_TMEM_BUSY, // sync load
             0x27 | 0x28 => {}                         // sync pipe / tile
             0x29 => {
+                // The pipeline (and its clock) stops once the work queued so
+                // far would have drained.
+                self.stop_clock();
                 self.status &= !(STATUS_PIPE_BUSY | STATUS_START_GCLK | STATUS_TMEM_BUSY);
                 return true;
             }

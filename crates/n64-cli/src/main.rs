@@ -20,10 +20,12 @@ struct Args {
     until_text: Option<String>,
     quiet: bool,
     fast: bool,
+    /// Scripted controller-1 input: (first frame, buttons, frames held).
+    presses: Vec<(u64, u16, u64)>,
 }
 
 fn usage() -> &'static str {
-    "usage: n64-cli <rom> [--frames N] [--screenshot out.png] [--screenshot-every K] [--until-text STR] [--quiet] [--fast]"
+    "usage: n64-cli <rom> [--frames N] [--screenshot out.png] [--screenshot-every K] [--until-text STR] [--quiet] [--fast] [--press FRAME:BUTTONS[:HOLD]]..."
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -36,6 +38,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         until_text: None,
         quiet: false,
         fast: false,
+        presses: Vec::new(),
     };
     let mut i = 0;
     while i < argv.len() {
@@ -61,6 +64,10 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--until-text" => args.until_text = Some(value("--until-text")?),
             "--quiet" => args.quiet = true,
             "--fast" => args.fast = true,
+            "--press" => {
+                let v = value("--press")?;
+                args.presses.push(parse_press(&v)?);
+            }
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with("--") => return Err(format!("unknown option: {s}")),
             s => {
@@ -112,7 +119,13 @@ fn main() -> ExitCode {
     let mut frames_run: u64 = 0;
     let mut stdout = io::stdout();
 
+    let mut pad: u16 = 0;
     for _ in 0..args.frames {
+        let want = args.presses.iter().filter(|p| (p.0..p.0 + p.2).contains(&frames_run)).fold(0, |b, p| b | p.1);
+        if want != pad {
+            pad = want;
+            n64.set_controller(0, pad, 0, 0);
+        }
         n64.run_frame();
         frames_run += 1;
 
@@ -322,6 +335,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parse_press_values() {
+        use n64_core::buttons::*;
+        assert_eq!(parse_press("2500:START"), Ok((2500, START, 5)));
+        assert_eq!(parse_press("10:a+b:30"), Ok((10, A | B, 30)));
+        assert_eq!(parse_press("0:0x8000:1"), Ok((0, 0x8000, 1)));
+        assert_eq!(parse_press("7:DU+CR"), Ok((7, D_UP | C_RIGHT, 5)));
+        for bad in ["", "x:A", "5", "5:Q", "5:A:0", "5:A:1:2", "5:0xZZ"] {
+            assert!(parse_press(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn crc32_of_iend() {
         assert_eq!(crc32(b"IEND"), 0xAE42_6082);
     }
@@ -355,4 +380,45 @@ mod tests {
             Some(151)
         );
     }
+}
+
+/// `FRAME:BUTTONS[:HOLD]`: hold BUTTONS on controller 1 from frame FRAME
+/// (0-based, applied before that frame runs) for HOLD frames (default 5).
+/// BUTTONS: `+`-separated names (A B Z START L R DU DD DL DR CU CD CL CR)
+/// or a hex mask such as `0x1000`.
+fn parse_press(s: &str) -> Result<(u64, u16, u64), String> {
+    use n64_core::buttons::*;
+    let bad = || format!("invalid --press value: {s} (expected FRAME:BUTTONS[:HOLD])");
+    let mut it = s.split(':');
+    let frame: u64 = it.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
+    let spec = it.next().ok_or_else(bad)?;
+    let hold: u64 = match it.next() {
+        Some(v) => v.parse().map_err(|_| bad())?,
+        None => 5,
+    };
+    if it.next().is_some() || hold == 0 {
+        return Err(bad());
+    }
+    let mut mask = 0u16;
+    for name in spec.split('+') {
+        mask |= match name.to_ascii_uppercase().as_str() {
+            "A" => A,
+            "B" => B,
+            "Z" => Z,
+            "START" | "S" => START,
+            "L" => L,
+            "R" => R,
+            "DU" => D_UP,
+            "DD" => D_DOWN,
+            "DL" => D_LEFT,
+            "DR" => D_RIGHT,
+            "CU" => C_UP,
+            "CD" => C_DOWN,
+            "CL" => C_LEFT,
+            "CR" => C_RIGHT,
+            h if h.starts_with("0X") => u16::from_str_radix(&h[2..], 16).map_err(|_| bad())?,
+            _ => return Err(bad()),
+        };
+    }
+    Ok((frame, mask, hold))
 }
