@@ -7,14 +7,28 @@
 //! TLUT entries live in the high half, each entry replicated four times
 //! (one per bank), so entry `i` is read at byte 0x800 + i * 8.
 
-use crate::{rd16, rd32, rd8, Rdp};
+use crate::{rd16, rd32, rd8, Rdp, Tile};
+
+// Texel decode kinds (tile size / format / TLUT combinations).
+const K4_TLUT: u8 = 0;
+const K4_IA: u8 = 1;
+const K4_CI: u8 = 2;
+const K4_I: u8 = 3;
+const K8_TLUT: u8 = 4;
+const K8_IA: u8 = 5;
+const K8_I: u8 = 6;
+const K16_YUV: u8 = 7;
+const K16_TLUT: u8 = 8;
+const K16_IA: u8 = 9;
+const K16_RGBA: u8 = 10;
+const K32: u8 = 11;
 
 #[inline]
 fn expand5(v: u32) -> i32 {
     ((v << 3) | (v >> 2)) as i32
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn rgba16(v: u32) -> [i32; 4] {
     [
         expand5((v >> 11) & 31),
@@ -24,7 +38,7 @@ pub(crate) fn rgba16(v: u32) -> [i32; 4] {
     ]
 }
 
-#[inline]
+#[inline(always)]
 fn ia16(v: u32) -> [i32; 4] {
     let i = ((v >> 8) & 0xFF) as i32;
     [i, i, i, (v & 0xFF) as i32]
@@ -32,7 +46,7 @@ fn ia16(v: u32) -> [i32; 4] {
 
 /// Tile coordinate processing for one axis: shift, subtract tile origin,
 /// clamp, mirror and mask. Returns (integer, integer + 1, 5-bit fraction).
-#[inline]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn tile_coord(
     v: i32,
@@ -82,18 +96,18 @@ pub(crate) fn tile_coord(
 }
 
 impl Rdp {
-    #[inline]
+    #[inline(always)]
     pub(crate) fn tm16(&self, a: u32) -> u32 {
         let a = (a & 0xFFE) as usize;
         ((self.tmem[a] as u32) << 8) | self.tmem[a + 1] as u32
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn tlut_raw(&self, idx: u32) -> u32 {
         self.tm16(0x800 + (idx & 0xFF) * 8)
     }
 
-    #[inline]
+    #[inline(always)]
     fn tlut(&self, idx: u32) -> [i32; 4] {
         let v = self.tlut_raw(idx);
         if self.om.tlut_ia {
@@ -268,66 +282,105 @@ impl Rdp {
     // ------------------------------------------------------------------
     // Fetch
 
-    /// Fetch and decode one texel at integer (already wrapped) coordinates.
+    /// Texel decode kind of `tile` under the current other modes (see
+    /// [`Rdp::texel`]).
     #[inline]
-    pub(crate) fn fetch(&self, ti: usize, s: i32, t: i32) -> [i32; 4] {
-        let tile = &self.tiles[ti];
-        let tb = (tile.tmem as u32 * 8).wrapping_add((t as u32).wrapping_mul(tile.line as u32 * 8));
-        let swap = if t & 1 != 0 { 4 } else { 0 };
-        let s = s as u32;
+    fn tex_kind(&self, tile: &Tile) -> u8 {
         let tlut = self.om.en_tlut;
-        let amask = if tlut { 0x7FF } else { 0xFFF };
         match tile.size {
             0 => {
-                let a = (tb.wrapping_add(s >> 1) ^ swap) & amask;
-                let b = self.tmem[a as usize] as u32;
-                let nib = if s & 1 == 0 { b >> 4 } else { b & 0xF };
                 if tlut {
-                    return self.tlut(((tile.palette as u32) << 4) | nib);
+                    K4_TLUT
+                } else {
+                    match tile.fmt {
+                        3 => K4_IA,
+                        2 => K4_CI,
+                        _ => K4_I,
+                    }
                 }
-                match tile.fmt {
-                    3 => {
+            }
+            1 => {
+                if tlut {
+                    K8_TLUT
+                } else if tile.fmt == 3 {
+                    K8_IA
+                } else {
+                    K8_I
+                }
+            }
+            2 => {
+                if tile.fmt == 1 {
+                    K16_YUV
+                } else if tlut {
+                    K16_TLUT
+                } else if matches!(tile.fmt, 3 | 4) {
+                    K16_IA
+                } else {
+                    K16_RGBA
+                }
+            }
+            _ => K32,
+        }
+    }
+
+    /// Texel row base: (TMEM byte address of row `t`, word swap for odd rows).
+    #[inline(always)]
+    fn tex_row(tile: &Tile, t: i32) -> (u32, u32) {
+        let tb = (tile.tmem as u32 * 8).wrapping_add((t as u32).wrapping_mul(tile.line as u32 * 8));
+        (tb, if t & 1 != 0 { 4 } else { 0 })
+    }
+
+    /// Fetch and decode one texel of kind `K` at column `s` of the row
+    /// `(tb, swap)` from [`Rdp::tex_row`].
+    #[inline(always)]
+    fn texel<const K: u8>(&self, palette: u8, tb: u32, swap: u32, s: i32) -> [i32; 4] {
+        let s = s as u32;
+        let tm = &self.tmem;
+        match K {
+            K4_TLUT | K4_IA | K4_CI | K4_I => {
+                let amask = if K == K4_TLUT { 0x7FF } else { 0xFFF };
+                let a = (tb.wrapping_add(s >> 1) ^ swap) & amask;
+                let b = tm[a as usize] as u32;
+                let nib = if s & 1 == 0 { b >> 4 } else { b & 0xF };
+                match K {
+                    K4_TLUT => self.tlut(((palette as u32) << 4) | nib),
+                    K4_IA => {
                         let i = nib >> 1;
                         let i8 = ((i << 5) | (i << 2) | (i >> 1)) as i32;
                         [i8, i8, i8, if nib & 1 != 0 { 255 } else { 0 }]
                     }
-                    2 => {
-                        let v = (((tile.palette as u32) << 4) | nib) as i32;
-                        [v; 4]
-                    }
+                    K4_CI => [(((palette as u32) << 4) | nib) as i32; 4],
                     _ => [(nib * 17) as i32; 4],
                 }
             }
-            1 => {
+            K8_TLUT | K8_IA | K8_I => {
+                let amask = if K == K8_TLUT { 0x7FF } else { 0xFFF };
                 let a = (tb.wrapping_add(s) ^ swap) & amask;
-                let b = self.tmem[a as usize] as u32;
-                if tlut {
-                    return self.tlut(b);
-                }
-                match tile.fmt {
-                    3 => {
+                let b = tm[a as usize] as u32;
+                match K {
+                    K8_TLUT => self.tlut(b),
+                    K8_IA => {
                         let i = ((b >> 4) * 17) as i32;
                         [i, i, i, ((b & 0xF) * 17) as i32]
                     }
                     _ => [b as i32; 4],
                 }
             }
-            2 => {
-                if tile.fmt == 1 {
-                    // YUV16: texel pairs stored as U Y0 V Y1.
-                    let a = ((tb.wrapping_add((s & !1).wrapping_mul(2)) ^ swap) & 0xFFC) as usize;
-                    let u = self.tmem[a] as i32 - 128;
-                    let v = self.tmem[a + 2] as i32 - 128;
-                    let y = self.tmem[a + 1 + ((s & 1) as usize) * 2] as i32;
-                    return [u, v, y, y];
-                }
+            K16_YUV => {
+                // YUV16: texel pairs stored as U Y0 V Y1.
+                let a = ((tb.wrapping_add((s & !1).wrapping_mul(2)) ^ swap) & 0xFFC) as usize;
+                let u = tm[a] as i32 - 128;
+                let v = tm[a + 2] as i32 - 128;
+                let y = tm[a + 1 + ((s & 1) as usize) * 2] as i32;
+                [u, v, y, y]
+            }
+            K16_TLUT | K16_IA | K16_RGBA => {
+                let amask = if K == K16_TLUT { 0x7FF } else { 0xFFF };
                 let a = (tb.wrapping_add(s.wrapping_mul(2)) ^ swap) & amask;
                 let v = self.tm16(a);
-                if tlut {
-                    return self.tlut(v >> 8);
-                }
-                match tile.fmt {
-                    3 | 4 => ia16(v),
+                match K {
+                    K16_TLUT => self.tlut(v >> 8),
+                    K16_IA => ia16(v),
                     _ => rgba16(v),
                 }
             }
@@ -342,7 +395,7 @@ impl Rdp {
 
     /// Raw texel for Copy mode: returns (value, is_32bit). 4/8-bit texels
     /// go through the TLUT when enabled (yielding a raw 16-bit entry).
-    #[inline]
+    #[inline(always)]
     pub(crate) fn fetch_copy(&self, ti: usize, s: i32, t: i32) -> (u32, bool) {
         let tile = &self.tiles[ti];
         let tb = (tile.tmem as u32 * 8).wrapping_add((t as u32).wrapping_mul(tile.line as u32 * 8));
@@ -395,32 +448,51 @@ impl Rdp {
     /// Sample tile `ti` at s10.5 coordinates (s, t). `filter` selects the
     /// texture-filter path (bilerp) versus the colour-convert path.
     pub(crate) fn sample(&self, ti: u8, s: i32, t: i32, filter: bool) -> [i32; 4] {
-        let ti = (ti & 7) as usize;
-        let tile = &self.tiles[ti];
+        let tile = &self.tiles[(ti & 7) as usize];
         let (s0, s1, sf) =
             tile_coord(s, tile.shift_s, tile.sl, tile.sh, tile.cs, tile.mask_s, tile.ms, false);
         let (t0, t1, tf) =
             tile_coord(t, tile.shift_t, tile.tl, tile.th, tile.ct, tile.mask_t, tile.mt, false);
+        let c = (s0, s1, sf, t0, t1, tf);
+        match self.tex_kind(tile) {
+            K4_TLUT => self.sample_k::<K4_TLUT>(tile, c, filter),
+            K4_IA => self.sample_k::<K4_IA>(tile, c, filter),
+            K4_CI => self.sample_k::<K4_CI>(tile, c, filter),
+            K4_I => self.sample_k::<K4_I>(tile, c, filter),
+            K8_TLUT => self.sample_k::<K8_TLUT>(tile, c, filter),
+            K8_IA => self.sample_k::<K8_IA>(tile, c, filter),
+            K8_I => self.sample_k::<K8_I>(tile, c, filter),
+            K16_YUV => self.sample_k::<K16_YUV>(tile, c, filter),
+            K16_TLUT => self.sample_k::<K16_TLUT>(tile, c, filter),
+            K16_IA => self.sample_k::<K16_IA>(tile, c, filter),
+            K16_RGBA => self.sample_k::<K16_RGBA>(tile, c, filter),
+            _ => self.sample_k::<K32>(tile, c, filter),
+        }
+    }
+
+    #[inline(always)]
+    fn sample_k<const K: u8>(&self, tile: &Tile, c: (i32, i32, i32, i32, i32, i32), filter: bool) -> [i32; 4] {
+        let (s0, s1, sf, t0, t1, tf) = c;
+        let p = tile.palette;
+        let (rb0, sw0) = Self::tex_row(tile, t0);
         if !filter {
-            return self.convert(self.fetch(ti, s0, t0));
+            return self.convert(self.texel::<K>(p, rb0, sw0, s0));
         }
-        if !self.om.bilerp_sample {
-            return self.fetch(ti, s0, t0);
-        }
-        let c0 = self.fetch(ti, s0, t0);
-        if sf == 0 && tf == 0 {
+        let c0 = self.texel::<K>(p, rb0, sw0, s0);
+        if !self.om.bilerp_sample || (sf == 0 && tf == 0) {
             return c0;
         }
-        let c1 = self.fetch(ti, s1, t0);
-        let c2 = self.fetch(ti, s0, t1);
+        let (rb1, sw1) = Self::tex_row(tile, t1);
+        let c1 = self.texel::<K>(p, rb0, sw0, s1);
+        let c2 = self.texel::<K>(p, rb1, sw1, s0);
         let mut out = [0i32; 4];
         if self.om.mid_texel && sf == 16 && tf == 16 {
-            let c3 = self.fetch(ti, s1, t1);
+            let c3 = self.texel::<K>(p, rb1, sw1, s1);
             for i in 0..4 {
                 out[i] = (c0[i] + c1[i] + c2[i] + c3[i] + 2) >> 2;
             }
         } else if sf + tf >= 32 {
-            let c3 = self.fetch(ti, s1, t1);
+            let c3 = self.texel::<K>(p, rb1, sw1, s1);
             let (is, it) = (32 - sf, 32 - tf);
             for i in 0..4 {
                 out[i] = c3[i] + ((is * (c2[i] - c3[i]) + it * (c1[i] - c3[i]) + 16) >> 5);

@@ -140,10 +140,8 @@ impl N64 {
             // 2 RSP cycles per 3 CPU cycles, remainder carried in `phase`.
             let t = phase as u64 + 2 * c;
             phase = (t % 3) as u32;
-            if !sys.rsp.idle() {
-                for _ in 0..t / 3 {
-                    sys.rsp_cycle();
-                }
+            if t >= 3 && !sys.rsp.idle() {
+                sys.rsp_run((t / 3) as u32);
             }
             if sys.mi.dirty {
                 break;
@@ -330,7 +328,7 @@ fn cycle_once(cpu: &mut Cpu, sys: &mut System, phase: &mut u32) -> bool {
     if *phase >= 3 {
         *phase -= 3;
         if !sys.rsp.idle() {
-            sys.rsp_cycle();
+            sys.rsp_run(1);
         }
     }
     special
@@ -343,32 +341,31 @@ fn cycle_once(cpu: &mut Cpu, sys: &mut System, phase: &mut u32) -> bool {
 fn rsp_only(sys: &mut System, phase: &mut u32, k: u64) -> u64 {
     // The RSP ticks on CPU cycles where `phase + 2` reaches 3: on the next
     // cycle if phase >= 1 (phase -= 1), otherwise on the one after (phase
-    // goes 0 -> 2 -> 1).
-    let mut j = 0;
-    while j < k {
-        if sys.rsp.idle() {
-            // Nothing can wake the RSP up within the window.
-            *phase = ((*phase as u64 + 2 * (k - j)) % 3) as u32;
-            return k;
-        }
-        if *phase == 0 {
-            if k - j < 2 {
-                *phase = 2;
-                return k;
+    // goes 0 -> 2 -> 1); `(phase + 2k) / 3` ticks fit in the window. Once
+    // idle, nothing can wake the RSP up within the window.
+    let ticks = (*phase as u64 + 2 * k) / 3;
+    if ticks != 0 && !sys.rsp.idle() {
+        let mut left = ticks;
+        let mut ph = *phase;
+        let mut base = sys.now;
+        while left != 0 {
+            let n = left.min(u32::MAX as u64);
+            left -= n;
+            let (t, p) = sys.rsp_run_timed(n as u32, base, ph);
+            if sys.mi.dirty {
+                // Stopped after the tick at CPU time `t`.
+                *phase = p;
+                return t - sys.now;
             }
-            j += 2;
-            *phase = 1;
-        } else {
-            j += 1;
-            *phase -= 1;
-        }
-        let t = sys.now + j;
-        sys.rsp_cycle_at(t);
-        if sys.mi.dirty {
-            break;
+            base = t;
+            ph = p;
+            if sys.rsp.idle() {
+                break;
+            }
         }
     }
-    j
+    *phase = ((*phase as u64 + 2 * k) % 3) as u32;
+    k
 }
 
 #[cfg(test)]

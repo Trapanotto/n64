@@ -256,6 +256,12 @@ pub struct Rdp {
     pub(crate) tmem: Vec<u8>,
     pub(crate) hidden: Vec<u8>,
     pub(crate) rng: u32,
+    /// Derived from the combine mode and cycle type: whether the combiner
+    /// reads texel 0 / texel 1 (see `derive_flags`).
+    pub(crate) need_tex0: bool,
+    pub(crate) need_tex1: bool,
+    /// The combiner output depends only on per-primitive constants.
+    pub(crate) comb_const: bool,
 }
 
 impl Default for Rdp {
@@ -328,6 +334,9 @@ impl Rdp {
             tmem: vec![0; 4096],
             hidden: Vec::new(),
             rng: 0x2545_F491,
+            need_tex0: false,
+            need_tex1: false,
+            comb_const: false,
         };
         r.set_other_modes(0);
         r.set_combine(0);
@@ -695,6 +704,44 @@ impl Rdp {
         let cycles = if m.cycle_type == 1 { 2 } else { 1 };
         m.needs_mem_color = (0..cycles).any(|c| m.m1a[c] == 1 || m.m2a[c] == 1);
         self.om = m;
+        self.derive_flags();
+    }
+
+    /// Recompute flags derived from the combine and other modes.
+    fn derive_flags(&mut self) {
+        let cc = &self.cc;
+        let reads = |c: usize, x: u8, xa: u8| {
+            [cc.rgb_a[c], cc.rgb_b[c], cc.rgb_c[c], cc.rgb_d[c], cc.a_a[c], cc.a_b[c], cc.a_c[c], cc.a_d[c]]
+                .iter()
+                .any(|&s| s == x || s == xa)
+        };
+        if self.om.cycle_type == 1 {
+            // Cycle 0: TEXEL0 = texel 0, TEXEL1 = texel 1; cycle 1 swaps them.
+            let t1 = reads(0, S_TEX1, S_TEX1_A) || reads(1, S_TEX0, S_TEX0_A);
+            let t0 = reads(0, S_TEX0, S_TEX0_A) || reads(1, S_TEX1, S_TEX1_A) || (t1 && self.om.convert_one);
+            self.need_tex0 = t0;
+            self.need_tex1 = t1;
+        } else {
+            // One cycle: only the second cycle's combiner runs, both texel
+            // inputs read texel 0.
+            self.need_tex0 = reads(1, S_TEX0, S_TEX0_A) || reads(1, S_TEX1, S_TEX1_A);
+            self.need_tex1 = false;
+        }
+        // Constant inputs: set only by commands, never per pixel.
+        let konst = |s: u8| {
+            matches!(s, S_PRIM | S_ENV | S_ONE | S_ZERO | S_KCEN | S_KSCALE | S_K4 | S_K5 | S_PRIM_A | S_ENV_A | S_PLOD)
+        };
+        let cyc_const = |c: usize, comb_ok: bool| {
+            [cc.rgb_a[c], cc.rgb_b[c], cc.rgb_c[c], cc.rgb_d[c], cc.a_a[c], cc.a_b[c], cc.a_c[c], cc.a_d[c]]
+                .iter()
+                .all(|&s| konst(s) || (comb_ok && (s == S_COMB || s == S_COMB_A)))
+        };
+        self.comb_const = if self.om.cycle_type == 1 {
+            // Cycle 1 may read cycle 0's (then constant) output.
+            cyc_const(0, false) && cyc_const(1, true)
+        } else {
+            cyc_const(1, false)
+        };
     }
 
     pub(crate) fn set_combine(&mut self, w: u64) {
@@ -723,6 +770,7 @@ impl Rdp {
         c.uses_noise = all.contains(&S_NOISE);
         c.uses_lod = all.contains(&S_LOD);
         self.cc = c;
+        self.derive_flags();
     }
 
     #[inline]

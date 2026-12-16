@@ -43,12 +43,19 @@ pub struct System {
 }
 
 /// What the RSP sees of the rest of the machine.
-pub struct Host<'a> {
+///
+/// `TIMED = false`: every RSP cycle of a batch happens at CPU time `now`
+/// and the batch is never cut short. `TIMED = true` (RSP-only windows):
+/// each running RSP cycle first advances `now` along the 2-per-3 clock
+/// pattern (`phase` as in `N64::rsp_phase`), and the batch ends after the
+/// cycle in which the RSP sets MI dirty.
+pub struct Host<'a, const TIMED: bool = false> {
     pub rdram: &'a mut [u8],
     pub rdp: &'a mut Rdp,
     pub mi: &'a mut Mi,
     /// Current time in CPU cycles (for RDP counters).
     pub now: u64,
+    pub phase: u32,
 }
 
 /// RCP clock cycles (62.5 MHz) elapsed after `cpu_cycles` CPU cycles (93.75 MHz).
@@ -57,10 +64,27 @@ pub fn rcp_time(cpu_cycles: u64) -> u64 {
     cpu_cycles * 2 / 3
 }
 
-impl RspHost for Host<'_> {
+impl<const TIMED: bool> RspHost for Host<'_, TIMED> {
     #[inline]
     fn rdram(&mut self) -> &mut [u8] {
         self.rdram
+    }
+    #[inline(always)]
+    fn tick(&mut self) {
+        if TIMED {
+            // The RSP ticks on the CPU cycle where `phase + 2` reaches 3.
+            if self.phase == 0 {
+                self.now += 2;
+                self.phase = 1;
+            } else {
+                self.now += 1;
+                self.phase -= 1;
+            }
+        }
+    }
+    #[inline(always)]
+    fn stop(&self) -> bool {
+        TIMED && self.mi.dirty
     }
     fn dpc_read(&mut self, reg: usize) -> u32 {
         self.rdp.set_time(rcp_time(self.now));
@@ -163,19 +187,23 @@ impl System {
         }
     }
 
-    /// One RSP clock.
+    /// `n` RSP clocks, all at CPU time `self.now`.
     #[inline]
-    pub fn rsp_cycle(&mut self) {
-        let mut host = Host { rdram: &mut self.rdram, rdp: &mut self.rdp, mi: &mut self.mi, now: self.now };
-        self.rsp.cycle(&mut host);
+    pub fn rsp_run(&mut self, n: u32) {
+        let mut host = Host::<false> { rdram: &mut self.rdram, rdp: &mut self.rdp, mi: &mut self.mi, now: self.now, phase: 0 };
+        self.rsp.run(&mut host, n);
     }
 
-    /// One RSP clock at CPU time `now` (when `self.now` lags behind, as in
-    /// bulk RSP-only stepping).
+    /// RSP-only window: `n` RSP clocks following CPU time `now` with
+    /// clock phase `phase`, stopping after the clock in which the RSP sets
+    /// MI dirty. Returns (CPU time of the last clock run, phase after it);
+    /// meaningful only if it stopped early.
     #[inline]
-    pub fn rsp_cycle_at(&mut self, now: u64) {
-        let mut host = Host { rdram: &mut self.rdram, rdp: &mut self.rdp, mi: &mut self.mi, now };
-        self.rsp.cycle(&mut host);
+    pub fn rsp_run_timed(&mut self, n: u32, now: u64, phase: u32) -> (u64, u32) {
+        let mut host: Host<'_, true> =
+            Host { rdram: &mut self.rdram, rdp: &mut self.rdp, mi: &mut self.mi, now, phase };
+        self.rsp.run(&mut host, n);
+        (host.now, host.phase)
     }
 
     /// Advance time to `t` and process due events (used by tests).
@@ -188,13 +216,13 @@ impl System {
 
     fn sp_read(&mut self, reg: usize) -> u32 {
         self.mi.dirty = true;
-        let mut host = Host { rdram: &mut self.rdram, rdp: &mut self.rdp, mi: &mut self.mi, now: self.now };
+        let mut host = Host::<false> { rdram: &mut self.rdram, rdp: &mut self.rdp, mi: &mut self.mi, now: self.now, phase: 0 };
         self.rsp.read_reg(reg, &mut host)
     }
 
     fn sp_write(&mut self, reg: usize, v: u32) {
         self.mi.dirty = true;
-        let mut host = Host { rdram: &mut self.rdram, rdp: &mut self.rdp, mi: &mut self.mi, now: self.now };
+        let mut host = Host::<false> { rdram: &mut self.rdram, rdp: &mut self.rdp, mi: &mut self.mi, now: self.now, phase: 0 };
         self.rsp.write_reg(reg, v, &mut host);
     }
 
@@ -271,7 +299,7 @@ impl System {
             0x40 => match (a >> 16) & 0xF {
                 0..=3 => {
                     let o = (a & 0x1FFF) as usize;
-                    put32(&mut self.rsp.mem_mut()[..], o, v);
+                    self.rsp.write_mem32(o, v);
                 }
                 4 => {
                     if a & 0xFFFF < 0x20 {

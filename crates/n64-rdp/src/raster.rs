@@ -191,15 +191,43 @@ impl Rdp {
 
     /// Walk one span in 1/2-cycle mode.
     fn render_span(&mut self, rdram: &mut [u8], y: i32, px0: i32, px1: i32, e: &LineEdges, a: &mut [i32; 8]) {
+        let cost = if self.om.cycle_type == 1 { 2 } else { 1 };
+        self.work = self.work.wrapping_add(((px1 - px0 + 1).max(0) as u32) * cost);
+        // Dispatch to a loop specialised on the main per-mode switches.
+        let cconst = self.span_const_comb();
+        let k = cconst.unwrap_or([0; 4]);
+        match (self.om.cycle_type == 1, cconst.is_some(), self.om.z_compare) {
+            (false, false, false) => self.span_loop::<false, false, false>(rdram, y, px0, px1, e, a, k),
+            (false, false, true) => self.span_loop::<false, false, true>(rdram, y, px0, px1, e, a, k),
+            (false, true, false) => self.span_loop::<false, true, false>(rdram, y, px0, px1, e, a, k),
+            (false, true, true) => self.span_loop::<false, true, true>(rdram, y, px0, px1, e, a, k),
+            (true, false, false) => self.span_loop::<true, false, false>(rdram, y, px0, px1, e, a, k),
+            (true, false, true) => self.span_loop::<true, false, true>(rdram, y, px0, px1, e, a, k),
+            (true, true, false) => self.span_loop::<true, true, false>(rdram, y, px0, px1, e, a, k),
+            (true, true, true) => self.span_loop::<true, true, true>(rdram, y, px0, px1, e, a, k),
+        }
+    }
+
+    /// Span loop for `pixel` with TWO = 2-cycle mode, CC = constant
+    /// combiner output `cconst`, ZC = Z compare enabled.
+    #[allow(clippy::too_many_arguments)]
+    fn span_loop<const TWO: bool, const CC: bool, const ZC: bool>(
+        &mut self,
+        rdram: &mut [u8],
+        y: i32,
+        px0: i32,
+        px1: i32,
+        e: &LineEdges,
+        a: &mut [i32; 8],
+        cconst: [i32; 4],
+    ) {
         let (_, _, maxl, minr) = e.bounds();
         let all = e.valid == 0xF;
         let dx = self.prim.dx;
-        let cost = if self.om.cycle_type == 1 { 2 } else { 1 };
-        self.work = self.work.wrapping_add(((px1 - px0 + 1).max(0) as u32) * cost);
         for px in px0..=px1 {
             let m = if all && px * 4 >= maxl && px * 4 + 4 <= minr { 0xFF } else { e.mask(px) };
             if m != 0 {
-                self.pixel(rdram, px, y, m, a);
+                self.pixel::<TWO, CC, ZC>(rdram, px, y, m, a, cconst);
             }
             for i in 0..8 {
                 a[i] = a[i].wrapping_add(dx[i]);
@@ -325,6 +353,28 @@ impl Rdp {
         self.work = self.work.wrapping_add(((px1 - px0 + 1) as u32).div_ceil(4));
         match img.size {
             2 => {
+                // Fast path: the span maps to one contiguous in-range run of
+                // RDRAM (no address wrap-around).
+                let first = row.wrapping_add(px0 as u32);
+                let last = row.wrapping_add(px1 as u32);
+                let a0 = img.addr as u64 + first as u64 * 2;
+                let a1 = img.addr as u64 + last as u64 * 2;
+                if first <= last && a1 < 1 << 32 && a0 >> 24 == a1 >> 24 {
+                    let start = (a0 as u32 & 0x00FF_FFFE) as usize;
+                    let n = (px1 - px0 + 1) as usize;
+                    if start + n * 2 <= rdram.len() && (start >> 1) + n <= self.hidden.len() {
+                        let hi = (fc >> 16) as u16;
+                        let lo = fc as u16;
+                        let dst = &mut rdram[start..start + n * 2];
+                        let hid = &mut self.hidden[start >> 1..(start >> 1) + n];
+                        for (k, (d, h)) in dst.chunks_exact_mut(2).zip(hid.iter_mut()).enumerate() {
+                            let v = if (start + k * 2) & 2 == 0 { hi } else { lo };
+                            d.copy_from_slice(&v.to_be_bytes());
+                            *h = if v & 1 != 0 { 3 } else { 0 };
+                        }
+                        return;
+                    }
+                }
                 for x in px0..=px1 {
                     let addr = img.addr.wrapping_add(row.wrapping_add(x as u32) * 2) & 0x00FF_FFFE;
                     let v = if addr & 2 == 0 { fc >> 16 } else { fc & 0xFFFF } as u16;
@@ -380,6 +430,7 @@ impl Rdp {
     }
 
     /// Copy one texel (s, t in s10.5) to the framebuffer.
+    #[inline(always)]
     fn copy_pixel(&mut self, rdram: &mut [u8], x: i32, y: i32, s: i32, t: i32, tile: u8) {
         if x < 0 || y < 0 {
             return;

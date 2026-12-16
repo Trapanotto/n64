@@ -1300,3 +1300,94 @@ fn dma_addresses_written_while_busy_survive_completion() {
     finish_dma(&mut rsp, &mut h);
     assert_eq!(&rsp.mem()[0x940..0x948], &h.rdram[0x5000..0x5008]);
 }
+
+// ------------------------------------------- multiply reference (48-bit i64)
+
+/// Reference model of the multiply family written directly on the 48-bit
+/// accumulator (the original straightforward formulation); the optimised
+/// 16-bit-lane implementation must match it bit for bit.
+fn ref_mul(funct: u32, vs: [u16; 8], t: [u16; 8], acc: &mut [i64; 8]) -> [u16; 8] {
+    let ss = |i: usize| (vs[i] as i16 as i64) * (t[i] as i16 as i64);
+    let mut out = [0u16; 8];
+    for i in 0..8 {
+        let (accum, p) = match funct {
+            0x00 | 0x01 => (false, ss(i) * 2 + 0x8000),
+            0x08 | 0x09 => (true, ss(i) * 2),
+            0x04 | 0x0C => (funct == 0x0C, ((vs[i] as u32 * t[i] as u32) >> 16) as i64),
+            0x05 | 0x0D => (funct == 0x0D, (vs[i] as i16 as i64) * (t[i] as i64)),
+            0x06 | 0x0E => (funct == 0x0E, (vs[i] as i64) * (t[i] as i16 as i64)),
+            _ => (funct == 0x0F, ss(i) << 16),
+        };
+        let a = if accum { acc[i] + p } else { p };
+        let a = (a << 16) >> 16; // truncate to 48 bits, sign-extended
+        acc[i] = a;
+        let hm = (a >> 16) as i32;
+        let (l, m) = (a as u16, (a >> 16) as u16);
+        out[i] = match funct {
+            0x04 | 0x0C | 0x06 | 0x0E => {
+                if hm < -32768 {
+                    0
+                } else if hm > 32767 {
+                    0xFFFF
+                } else {
+                    l
+                }
+            }
+            0x01 | 0x09 => {
+                if hm < 0 {
+                    0
+                } else if hm > 0x7FFF {
+                    0xFFFF
+                } else {
+                    m
+                }
+            }
+            _ => hm.clamp(-32768, 32767) as u16,
+        };
+    }
+    out
+}
+
+#[test]
+fn multiply_family_matches_reference() {
+    let edge: [u16; 12] = [0, 1, 0x7FFF, 0x8000, 0x8001, 0xFFFF, 0xFFFE, 0x4000, 0xC000, 0x1234, 0xFEDC, 0x00FF];
+    let mut seed = 0x1234_5678_9ABC_DEF0u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut pick = || {
+        let r = rnd();
+        if r & 1 == 0 {
+            edge[(r >> 8) as usize % edge.len()]
+        } else {
+            (r >> 16) as u16
+        }
+    };
+    for &funct in &[0x00u32, 0x01, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0C, 0x0D, 0x0E, 0x0F] {
+        for e in 0..16u32 {
+            for _ in 0..200 {
+                let mut vu = Vu::new();
+                let vs: [u16; 8] = std::array::from_fn(|_| pick());
+                let vt: [u16; 8] = std::array::from_fn(|_| pick());
+                vu.vr[1] = vs;
+                vu.vr[2] = vt;
+                let mut acc = [0i64; 8];
+                for i in 0..8 {
+                    let a = ((pick() as u64) << 32 | (pick() as u64) << 16 | pick() as u64) as i64;
+                    acc[i] = (a << 16) >> 16;
+                    vu.set_acc(i, acc[i]);
+                }
+                let t: [u16; 8] = std::array::from_fn(|i| vt[vu::SHUFFLE[e as usize][i] as usize]);
+                let want = ref_mul(funct, vs, t, &mut acc);
+                vu.execute(vop(funct, 3, 1, 2, e));
+                assert_eq!(vu.vr[3], want, "funct {funct:#x} e {e} vs {vs:04x?} t {t:04x?}");
+                for i in 0..8 {
+                    assert_eq!(vu.acc(i), acc[i], "acc funct {funct:#x} lane {i}");
+                }
+            }
+        }
+    }
+}

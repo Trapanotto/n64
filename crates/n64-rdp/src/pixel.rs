@@ -129,7 +129,7 @@ impl Rdp {
         ((t0 & 7) as u8, (t1 & 7) as u8, sext9(frac))
     }
 
-    #[inline]
+    #[inline(always)]
     fn combine(&self, c: usize) -> [i32; 4] {
         let cc = &self.cc;
         let inp = &self.inp;
@@ -164,13 +164,13 @@ impl Rdp {
         k.clamp(0, 255)
     }
 
-    #[inline]
+    #[inline(always)]
     fn set_tex(&mut self, slot: u8, aslot: u8, c: [i32; 4]) {
         self.inp[slot as usize] = c;
         self.inp[aslot as usize] = [c[3]; 4];
     }
 
-    #[inline]
+    #[inline(always)]
     fn blend_src(&self, sel: u8, pix: &[i32; 3], mem: &[i32; 3]) -> [i32; 3] {
         match sel {
             0 => *pix,
@@ -184,7 +184,7 @@ impl Rdp {
     /// (2-cycle first cycle). Otherwise the result is the P input unless
     /// `blend_en`, and divides by (a + b) unless force-blend is set.
     #[allow(clippy::too_many_arguments)]
-    #[inline]
+    #[inline(always)]
     fn blend(&self, cyc: usize, pix: &[i32; 3], pa: i32, sa: i32, mem: &[i32; 3], mem_a: i32, shift_only: bool, blend_en: bool) -> [i32; 3] {
         let om = &self.om;
         let p = self.blend_src(om.m1a[cyc], pix, mem);
@@ -217,7 +217,7 @@ impl Rdp {
     }
 
     /// Read memory colour and coverage at framebuffer pixel index `idx`.
-    #[inline]
+    #[inline(always)]
     fn fb_read(&self, rdram: &[u8], idx: u32) -> ([i32; 3], i32) {
         let img = &self.color_img;
         let om = &self.om;
@@ -252,7 +252,7 @@ impl Rdp {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn fb_write(&mut self, rdram: &mut [u8], idx: u32, x: i32, y: i32, c: [i32; 3], cvg: i32, color: bool) {
         let img = self.color_img;
         match img.size {
@@ -304,9 +304,31 @@ impl Rdp {
         }
     }
 
-    /// Process one pixel with coverage `mask` and interpolated attributes.
-    pub(crate) fn pixel(&mut self, rdram: &mut [u8], x: i32, y: i32, mask: u8, a: &[i32; 8]) {
-        let two = self.om.cycle_type == 1;
+    /// Combiner output for the current span if it does not vary per pixel
+    /// (see `Rdp::comb_const`): computed exactly as `shade_tex_combine`
+    /// would, without disturbing the COMBINED slot (which carries the
+    /// previous pixel's output).
+    pub(crate) fn span_const_comb(&mut self) -> Option<[i32; 4]> {
+        if !self.comb_const {
+            return None;
+        }
+        let saved = (self.inp[S_COMB as usize], self.inp[S_COMB_A as usize]);
+        let c = if self.om.cycle_type == 1 {
+            let c0 = self.combine(0);
+            self.inp[S_COMB as usize] = c0;
+            self.inp[S_COMB_A as usize] = [c0[3]; 4];
+            self.combine(1)
+        } else {
+            self.combine(1)
+        };
+        (self.inp[S_COMB as usize], self.inp[S_COMB_A as usize]) = saved;
+        Some(c)
+    }
+
+    /// Shade, texturing and colour combiner for one pixel (the general
+    /// path). Returns the unclamped combiner output.
+    #[inline(always)]
+    fn shade_tex_combine(&mut self, a: &[i32; 8], two: bool) -> [i32; 4] {
         let shade = [clamp_shade(a[0]), clamp_shade(a[1]), clamp_shade(a[2]), clamp_shade(a[3])];
         self.inp[S_SHADE as usize] = shade;
         self.inp[S_SHADE_A as usize] = [shade[3]; 4];
@@ -329,9 +351,15 @@ impl Rdp {
             } else {
                 (self.prim.tile, (self.prim.tile + 1) & 7)
             };
-            tex0 = self.sample(t0, s, t, self.om.bi_lerp0);
+            // Sampling is pure: texels the combiner never reads are skipped
+            // (their slots are still written, with unused values).
+            if self.need_tex0 {
+                tex0 = self.sample(t0, s, t, self.om.bi_lerp0);
+            }
             tex1 = if two {
-                if self.om.convert_one {
+                if !self.need_tex1 {
+                    [0; 4]
+                } else if self.om.convert_one {
                     self.convert(tex0)
                 } else {
                     self.sample(t1, s, t, self.om.bi_lerp1)
@@ -340,13 +368,10 @@ impl Rdp {
                 tex0
             };
         }
-        if self.cc.uses_noise {
-            let n = (((self.rand() & 7) << 6) | 0x20) as i32;
-            self.inp[S_NOISE as usize] = [n; 4];
-        }
+        self.noise();
 
         // Colour combiner
-        let comb = if two {
+        if two {
             self.set_tex(S_TEX0, S_TEX0_A, tex0);
             self.set_tex(S_TEX1, S_TEX1_A, tex1);
             let c0 = self.combine(0);
@@ -361,6 +386,36 @@ impl Rdp {
             self.set_tex(S_TEX0, S_TEX0_A, tex0);
             self.set_tex(S_TEX1, S_TEX1_A, tex0);
             self.combine(1)
+        }
+    }
+
+    #[inline(always)]
+    fn noise(&mut self) {
+        if self.cc.uses_noise {
+            let n = (((self.rand() & 7) << 6) | 0x20) as i32;
+            self.inp[S_NOISE as usize] = [n; 4];
+        }
+    }
+
+    /// Process one pixel with coverage `mask` and interpolated attributes.
+    /// TWO = 2-cycle mode; CC = the combiner output is the span constant
+    /// `cconst`; ZC = om.z_compare.
+    #[inline(always)]
+    pub(crate) fn pixel<const TWO: bool, const CC: bool, const ZC: bool>(
+        &mut self,
+        rdram: &mut [u8],
+        x: i32,
+        y: i32,
+        mask: u8,
+        a: &[i32; 8],
+        cconst: [i32; 4],
+    ) {
+        let two = TWO;
+        let comb = if CC {
+            self.noise();
+            cconst
+        } else {
+            self.shade_tex_combine(a, two)
         };
         let comb = [comb[0].clamp(0, 255), comb[1].clamp(0, 255), comb[2].clamp(0, 255), comb[3].clamp(0, 255)];
         self.inp[S_COMB as usize] = comb;
@@ -422,7 +477,7 @@ impl Rdp {
         let zaddr = self.z_addr.wrapping_add(idx.wrapping_mul(2)) & 0x00FF_FFFE;
         let overflow;
         let blend_en;
-        if om.z_compare {
+        if ZC {
             let zw = rd16(rdram, zaddr) as u32;
             let zh = *self.hidden.get((zaddr >> 1) as usize).unwrap_or(&0) as u32;
             let oz = z_decompress(zw >> 2);
@@ -457,13 +512,14 @@ impl Rdp {
         }
 
         // Blender
+        let sa = clamp_shade(a[3]);
         let pix = [comb[0], comb[1], comb[2]];
         let mem_a = memcvg << 5;
         let out = if two {
-            let b0 = self.blend(0, &pix, pix_alpha, shade[3], &mem, mem_a, true, true);
-            self.blend(1, &b0, pix_alpha, shade[3], &mem, mem_a, false, blend_en)
+            let b0 = self.blend(0, &pix, pix_alpha, sa, &mem, mem_a, true, true);
+            self.blend(1, &b0, pix_alpha, sa, &mem, mem_a, false, blend_en)
         } else {
-            self.blend(0, &pix, pix_alpha, shade[3], &mem, mem_a, false, blend_en)
+            self.blend(0, &pix, pix_alpha, sa, &mem, mem_a, false, blend_en)
         };
 
         // Coverage destination

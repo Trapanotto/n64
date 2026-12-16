@@ -4,6 +4,7 @@
 //! Element 0 is the most significant (lowest-addressed) halfword of a
 //! register; byte 0 is the high byte of element 0.
 
+use crate::simd::V;
 use crate::tables::{RCP_TABLE, RSQ_TABLE};
 
 /// One 128-bit vector register as 8 halfword elements.
@@ -31,6 +32,23 @@ const fn gen_shuffle() -> [[u8; 8]; 16] {
 /// Element selection for the `e` field: lane `i` of the operand reads
 /// element `SHUFFLE[e][i]` of VT.
 pub static SHUFFLE: [[u8; 8]; 16] = gen_shuffle();
+
+/// Element-selection classes of the `e` field (const parameter of
+/// [`Vu::execute_op`]): whole register (e = 0, 1), broadcast of one element
+/// (e = 8..15), or quarter/half selection through [`SHUFFLE`] (e = 2..7).
+pub const SH_NONE: u8 = 0;
+pub const SH_BCAST: u8 = 1;
+pub const SH_TABLE: u8 = 2;
+
+/// Element-selection class of `e` (0..15).
+#[inline]
+pub const fn shuffle_class(e: u32) -> u8 {
+    match e & 15 {
+        0 | 1 => SH_NONE,
+        8..=15 => SH_BCAST,
+        _ => SH_TABLE,
+    }
+}
 
 const SAT_MID: u8 = 0;
 const SAT_LOW: u8 = 1;
@@ -159,48 +177,47 @@ impl Vu {
         }
     }
 
-    /// Multiply(-accumulate) datapath: ACC = (ACC if `ACCUM`) + prod(i),
-    /// truncated to 48 bits; result lane clamped according to `MODE`.
+    /// Multiply(-accumulate) datapath: ACC = (ACC if `ACCUM`) + P, truncated
+    /// to 48 bits; result lane clamped according to `MODE`.
+    ///
+    /// The 48-bit product P is given as three 16-bit lane vectors (`p.0` =
+    /// bits 47..32, `p.1` = 31..16, `p.2` = 15..0); the addition is done in
+    /// 16-bit lanes with explicit carries.
     #[inline(always)]
-    fn mac<const ACCUM: bool, const MODE: u8>(&mut self, prod: impl Fn(usize) -> i64) -> VReg {
-        let mut out = [0u16; 8];
-        for i in 0..8 {
-            let mut a = prod(i);
-            if ACCUM {
-                a += self.acc(i);
+    fn mac<const ACCUM: bool, const MODE: u8>(&mut self, p: (V, V, V)) -> VReg {
+        let (ph, pm, pl) = p;
+        let (h, m, l) = if ACCUM {
+            // Carries are masks (all ones = 1), so `x - carry` adds it.
+            let l = V::load(&self.acc_l).add(pl);
+            let c1 = l.lt_u(pl);
+            let m1 = V::load(&self.acc_m).add(pm);
+            let c2a = m1.lt_u(pm);
+            let m = m1.sub(c1);
+            let c2b = c1.and(m.eq(V::zero()));
+            let h = V::load(&self.acc_h).add(ph).sub(c2a.or(c2b));
+            (h, m, l)
+        } else {
+            (ph, pm, pl)
+        };
+        h.store(&mut self.acc_h);
+        m.store(&mut self.acc_m);
+        l.store(&mut self.acc_l);
+        // ACC[47:16] (= h:m) is a valid signed 16-bit value iff h is the
+        // sign extension of m.
+        let neg = h.sign();
+        let in_range = h.eq(m.sign());
+        let out = match MODE {
+            // In range: mid; else 0x8000 / 0x7FFF.
+            SAT_MID => V::select(in_range, m, V::splat(0x7FFF).xor(neg)),
+            // In range: low; else 0 / 0xFFFF.
+            SAT_LOW => V::select(in_range, l, V::splat(0xFFFF).xor(neg)),
+            // Negative: 0; above 0x7FFF: 0xFFFF; else mid.
+            _ => {
+                let over = h.eq(V::zero()).xor(V::splat(0xFFFF)).or(m.sign());
+                m.or(over).andnot(neg)
             }
-            let h = (a >> 32) as u16;
-            let m = (a >> 16) as u16;
-            let l = a as u16;
-            self.acc_h[i] = h;
-            self.acc_m[i] = m;
-            self.acc_l[i] = l;
-            // ACC[47:16] as a signed 32-bit value.
-            let hm = ((h as i16 as i32) << 16) | m as i32;
-            out[i] = match MODE {
-                // In range: mid (== clamped value); else 0x8000 / 0x7FFF.
-                SAT_MID => hm.clamp(-32768, 32767) as u16,
-                SAT_LOW => {
-                    if hm < -32768 {
-                        0
-                    } else if hm > 32767 {
-                        0xFFFF
-                    } else {
-                        l
-                    }
-                }
-                _ => {
-                    if hm < 0 {
-                        0
-                    } else if hm > 0x7FFF {
-                        0xFFFF
-                    } else {
-                        m
-                    }
-                }
-            };
-        }
-        out
+        };
+        out.to_array()
     }
 
     pub fn vco(&self) -> u16 {
@@ -261,9 +278,11 @@ impl Vu {
 
     // ------------------------------------------------------- computational
 
-    /// Execute a COP2 computational instruction (bit 25 set).
+    /// Execute a COP2 computational instruction (bit 25 set). `SH` is the
+    /// element-selection class of the instruction's `e` field (see
+    /// [`shuffle_class`]); it must match `e`.
     #[inline(always)]
-    pub fn execute(&mut self, instr: u32) {
+    pub fn execute_op<const F: u32, const SH: u8>(&mut self, instr: u32) {
         let e = ((instr >> 21) & 15) as usize;
         let vt_i = ((instr >> 16) & 31) as usize;
         let vs_i = ((instr >> 11) & 31) as usize;
@@ -271,77 +290,107 @@ impl Vu {
         let vs = self.vr[vs_i];
         let vt = self.vr[vt_i];
         let sh = &SHUFFLE[e];
-        let t: VReg = match e {
-            0 | 1 => vt,
-            8..=15 => [vt[e & 7]; 8],
-            _ => std::array::from_fn(|i| vt[sh[i] as usize]),
+        let t: VReg = match SH {
+            SH_NONE => vt,
+            SH_BCAST => [vt[e & 7]; 8],
+            _ => std::array::from_fn(|i| vt[sh[i] as usize & 7]),
         };
         let mut out = [0u16; 8];
 
+        // 48-bit products as (bits 47..32, 31..16, 15..0); see `mac`.
+        let (vsv, tv) = (V::load(&vs), V::load(&t));
+        let frac = |rnd: bool| {
+            // 2 * s16 * s16 (+ 0x8000 when rounding).
+            let lo = vsv.mullo(tv);
+            let hi = vsv.mulhs(tv);
+            let mut pl = lo.shl1();
+            let mut pm = hi.shl1().or(lo.shr15());
+            let mut ph = hi.sign();
+            if rnd {
+                let c = pl.sign();
+                pl = pl.add(V::splat(0x8000));
+                pm = pm.sub(c);
+                ph = ph.sub(c.and(pm.eq(V::zero())));
+            }
+            (ph, pm, pl)
+        };
+        // (u16 x u16) >> 16.
+        let low = || (V::zero(), V::zero(), vsv.mulhu(tv));
+        // s16 (vs) x u16 (t).
+        let mid = || {
+            let hi = vsv.mulhu(tv).sub(vsv.sign().and(tv));
+            (hi.sign(), hi, vsv.mullo(tv))
+        };
+        // u16 (vs) x s16 (t).
+        let midn = || {
+            let hi = vsv.mulhu(tv).sub(tv.sign().and(vsv));
+            (hi.sign(), hi, vsv.mullo(tv))
+        };
+        // (s16 x s16) << 16.
+        let high = || (vsv.mulhs(tv), vsv.mullo(tv), V::zero());
+
         // Multiply family: specialised per opcode (accumulate / clamp mode
         // are compile-time constants of `mac`), branch-free per lane.
-        match instr & 63 {
+        match F {
             // ---------------------------------------------------- multiply
             0x00 => {
                 // VMULF
-                self.vr[vd_i] =
-                    self.mac::<false, SAT_MID>(|i| (vs[i] as i16 as i64) * (t[i] as i16 as i64) * 2 + 0x8000);
+                self.vr[vd_i] = self.mac::<false, SAT_MID>(frac(true));
                 return;
             }
             0x01 => {
                 // VMULU
-                self.vr[vd_i] =
-                    self.mac::<false, SAT_UNS>(|i| (vs[i] as i16 as i64) * (t[i] as i16 as i64) * 2 + 0x8000);
+                self.vr[vd_i] = self.mac::<false, SAT_UNS>(frac(true));
                 return;
             }
             0x08 => {
                 // VMACF
-                self.vr[vd_i] = self.mac::<true, SAT_MID>(|i| (vs[i] as i16 as i64) * (t[i] as i16 as i64) * 2);
+                self.vr[vd_i] = self.mac::<true, SAT_MID>(frac(false));
                 return;
             }
             0x09 => {
                 // VMACU
-                self.vr[vd_i] = self.mac::<true, SAT_UNS>(|i| (vs[i] as i16 as i64) * (t[i] as i16 as i64) * 2);
+                self.vr[vd_i] = self.mac::<true, SAT_UNS>(frac(false));
                 return;
             }
             0x04 => {
                 // VMUDL
-                self.vr[vd_i] = self.mac::<false, SAT_LOW>(|i| ((vs[i] as u32 * t[i] as u32) >> 16) as i64);
+                self.vr[vd_i] = self.mac::<false, SAT_LOW>(low());
                 return;
             }
             0x0C => {
                 // VMADL
-                self.vr[vd_i] = self.mac::<true, SAT_LOW>(|i| ((vs[i] as u32 * t[i] as u32) >> 16) as i64);
+                self.vr[vd_i] = self.mac::<true, SAT_LOW>(low());
                 return;
             }
             0x05 => {
                 // VMUDM
-                self.vr[vd_i] = self.mac::<false, SAT_MID>(|i| (vs[i] as i16 as i64) * (t[i] as i64));
+                self.vr[vd_i] = self.mac::<false, SAT_MID>(mid());
                 return;
             }
             0x0D => {
                 // VMADM
-                self.vr[vd_i] = self.mac::<true, SAT_MID>(|i| (vs[i] as i16 as i64) * (t[i] as i64));
+                self.vr[vd_i] = self.mac::<true, SAT_MID>(mid());
                 return;
             }
             0x06 => {
                 // VMUDN
-                self.vr[vd_i] = self.mac::<false, SAT_LOW>(|i| (vs[i] as i64) * (t[i] as i16 as i64));
+                self.vr[vd_i] = self.mac::<false, SAT_LOW>(midn());
                 return;
             }
             0x0E => {
                 // VMADN
-                self.vr[vd_i] = self.mac::<true, SAT_LOW>(|i| (vs[i] as i64) * (t[i] as i16 as i64));
+                self.vr[vd_i] = self.mac::<true, SAT_LOW>(midn());
                 return;
             }
             0x07 => {
                 // VMUDH
-                self.vr[vd_i] = self.mac::<false, SAT_MID>(|i| ((vs[i] as i16 as i64) * (t[i] as i16 as i64)) << 16);
+                self.vr[vd_i] = self.mac::<false, SAT_MID>(high());
                 return;
             }
             0x0F => {
                 // VMADH
-                self.vr[vd_i] = self.mac::<true, SAT_MID>(|i| ((vs[i] as i16 as i64) * (t[i] as i16 as i64)) << 16);
+                self.vr[vd_i] = self.mac::<true, SAT_MID>(high());
                 return;
             }
             0x03 => {
@@ -708,9 +757,9 @@ impl Vu {
 
     /// LWC2. `base` is the value of GPR rs; `dmem` is the 4 KiB DMEM.
     #[inline(always)]
-    pub fn load(&mut self, instr: u32, base: u32, dmem: &[u8]) {
+    pub fn load_op<const OP: u32>(&mut self, instr: u32, base: u32, dmem: &[u8; 0x1000]) {
         let vt = ((instr >> 16) & 31) as usize;
-        let op = (instr >> 11) & 31;
+        let op = OP;
         let e = ((instr >> 7) & 15) as usize;
         let off = sext7(instr);
         let rd = |a: u32| dmem[(a & 0xFFF) as usize];
@@ -718,30 +767,35 @@ impl Vu {
             0..=3 => {
                 // LBV LSV LLV LDV
                 let n = 1usize << op;
-                let mut addr = base.wrapping_add((off << op) as u32);
-                let end = (e + n).min(16);
-                for b in e..end {
-                    self.set_byte(vt, b, rd(addr));
-                    addr = addr.wrapping_add(1);
+                let addr = base.wrapping_add((off << op) as u32);
+                let a = (addr & 0xFFF) as usize;
+                let mut bytes = reg_bytes(&self.vr[vt]);
+                if e + n <= 16 && a + n <= 0x1000 {
+                    bytes[e..e + n].copy_from_slice(&dmem[a..a + n]);
+                } else {
+                    for k in 0..n {
+                        if e + k < 16 {
+                            bytes[e + k] = rd(addr.wrapping_add(k as u32));
+                        }
+                    }
                 }
+                self.vr[vt] = bytes_reg(&bytes);
             }
             4 => {
                 // LQV
-                let mut addr = base.wrapping_add((off << 4) as u32);
+                let addr = base.wrapping_add((off << 4) as u32);
                 if e == 0 && addr & 15 == 0 {
                     // Aligned full-register load.
                     let a = (addr & 0xFF0) as usize;
-                    let r = &mut self.vr[vt];
-                    for (i, x) in r.iter_mut().enumerate() {
-                        *x = u16::from_be_bytes([dmem[a + 2 * i], dmem[a + 2 * i + 1]]);
-                    }
+                    self.vr[vt] = bytes_reg(dmem[a..a + 16].try_into().unwrap());
                     return;
                 }
                 let end = (16 + e - (addr & 15) as usize).min(16);
+                let mut bytes = reg_bytes(&self.vr[vt]);
                 for b in e..end {
-                    self.set_byte(vt, b, rd(addr));
-                    addr = addr.wrapping_add(1);
+                    bytes[b] = rd(addr.wrapping_add((b - e) as u32));
                 }
+                self.vr[vt] = bytes_reg(&bytes);
             }
             5 => {
                 // LRV
@@ -826,9 +880,9 @@ impl Vu {
 
     /// SWC2. `base` is the value of GPR rs; `dmem` is the 4 KiB DMEM.
     #[inline(always)]
-    pub fn store(&self, instr: u32, base: u32, dmem: &mut [u8]) {
+    pub fn store_op<const OP: u32>(&self, instr: u32, base: u32, dmem: &mut [u8; 0x1000]) {
         let vt = ((instr >> 16) & 31) as usize;
-        let op = (instr >> 11) & 31;
+        let op = OP;
         let e = ((instr >> 7) & 15) as usize;
         let off = sext7(instr);
         let mut wr = |a: u32, v: u8| dmem[(a & 0xFFF) as usize] = v;
@@ -836,27 +890,30 @@ impl Vu {
             0..=3 => {
                 // SBV SSV SLV SDV
                 let n = 1usize << op;
-                let mut addr = base.wrapping_add((off << op) as u32);
-                for b in e..e + n {
-                    wr(addr, self.byte(vt, b & 15));
-                    addr = addr.wrapping_add(1);
+                let addr = base.wrapping_add((off << op) as u32);
+                let a = (addr & 0xFFF) as usize;
+                let bytes = reg_bytes(&self.vr[vt]);
+                if e + n <= 16 && a + n <= 0x1000 {
+                    dmem[a..a + n].copy_from_slice(&bytes[e..e + n]);
+                } else {
+                    for k in 0..n {
+                        wr(addr.wrapping_add(k as u32), bytes[(e + k) & 15]);
+                    }
                 }
             }
             4 => {
                 // SQV
-                let mut addr = base.wrapping_add((off << 4) as u32);
+                let addr = base.wrapping_add((off << 4) as u32);
+                let bytes = reg_bytes(&self.vr[vt]);
                 if e == 0 && addr & 15 == 0 {
                     // Aligned full-register store.
                     let a = (addr & 0xFF0) as usize;
-                    for (i, x) in self.vr[vt].iter().enumerate() {
-                        dmem[a + 2 * i..a + 2 * i + 2].copy_from_slice(&x.to_be_bytes());
-                    }
+                    dmem[a..a + 16].copy_from_slice(&bytes);
                     return;
                 }
                 let end = e + 16 - (addr & 15) as usize;
                 for b in e..end {
-                    wr(addr, self.byte(vt, b & 15));
-                    addr = addr.wrapping_add(1);
+                    wr(addr.wrapping_add((b - e) as u32), bytes[b & 15]);
                 }
             }
             5 => {
@@ -947,4 +1004,42 @@ impl Vu {
             _ => {}
         }
     }
+}
+
+/// Runtime-dispatched wrappers around the const-generic per-opcode bodies.
+impl Vu {
+    /// Execute a COP2 computational instruction (bit 25 set).
+    pub fn execute(&mut self, instr: u32) {
+        match shuffle_class(instr >> 21) {
+            SH_NONE => crate::seq64!(instr & 63, F => self.execute_op::<F, SH_NONE>(instr)),
+            SH_BCAST => crate::seq64!(instr & 63, F => self.execute_op::<F, SH_BCAST>(instr)),
+            _ => crate::seq64!(instr & 63, F => self.execute_op::<F, SH_TABLE>(instr)),
+        }
+    }
+
+    /// LWC2. `base` is the value of GPR rs; `dmem` is the 4 KiB DMEM.
+    pub fn load(&mut self, instr: u32, base: u32, dmem: &[u8; 0x1000]) {
+        crate::seq64!((instr >> 11) & 31, OP => self.load_op::<OP>(instr, base, dmem))
+    }
+
+    /// SWC2. `base` is the value of GPR rs; `dmem` is the 4 KiB DMEM.
+    pub fn store(&self, instr: u32, base: u32, dmem: &mut [u8; 0x1000]) {
+        crate::seq64!((instr >> 11) & 31, OP => self.store_op::<OP>(instr, base, dmem))
+    }
+}
+
+/// Register as 16 big-endian bytes (byte 0 = high byte of element 0).
+#[inline(always)]
+fn reg_bytes(r: &VReg) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    for i in 0..8 {
+        b[2 * i..2 * i + 2].copy_from_slice(&r[i].to_be_bytes());
+    }
+    b
+}
+
+/// Inverse of [`reg_bytes`].
+#[inline(always)]
+fn bytes_reg(b: &[u8; 16]) -> VReg {
+    std::array::from_fn(|i| u16::from_be_bytes([b[2 * i], b[2 * i + 1]]))
 }
