@@ -40,7 +40,7 @@ const ctx = canvas.getContext('2d');
 const fileInput = $('file');
 const pauseBtn = $('pause');
 const resetBtn = $('reset');
-const fastBox = $('fast');
+const modeSelect = $('mode');
 const msgEl = $('msg');
 const romNameEl = $('rom-name');
 const statFps = $('stat-fps');
@@ -408,28 +408,35 @@ window.addEventListener('gamepaddisconnected', () => setMsg('Gamepad getrennt.')
 canvas.width = 320;
 canvas.height = 240;
 
-// ------------------------------------------------------------ fast mode ---
+// ------------------------------------------------------- timing model ---
 
-// Instruction-stepped CPU ("Schnellmodus"); on by default, remembered.
-const FAST_KEY = 'n64.fastMode';
+// 0 = cycle-accurate, 1 = fast (instruction-stepped, default), 2 = performance
+// (approximate timing). Remembered between visits.
+const MODE_KEY = 'n64.mode';
 
-function storedFast() {
+function storedMode() {
   try {
-    return localStorage.getItem(FAST_KEY) !== '0';
+    const m = localStorage.getItem(MODE_KEY);
+    if (m === '0' || m === '1' || m === '2') return m;
+    // Setting of earlier versions (a checkbox).
+    return localStorage.getItem('n64.fastMode') === '0' ? '0' : '1';
   } catch {
-    return true;
+    return '1';
   }
 }
 
-function applyFast() {
+function applyMode() {
+  worker.postMessage({ type: 'mode', mode: Number(modeSelect.value) });
+}
+
+modeSelect.value = storedMode();
+modeSelect.addEventListener('change', () => {
   try {
-    localStorage.setItem(FAST_KEY, fastBox.checked ? '1' : '0');
+    localStorage.setItem(MODE_KEY, modeSelect.value);
   } catch {
     // Storage unavailable (private mode): the setting just isn't kept.
   }
-  worker.postMessage({ type: 'fast', on: fastBox.checked });
-}
-
-fastBox.checked = storedFast();
-fastBox.addEventListener('change', applyFast);
-applyFast();
+  applyMode();
+  modeSelect.blur(); // give the keyboard back to the game
+});
+applyMode();

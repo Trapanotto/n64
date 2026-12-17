@@ -1,5 +1,5 @@
 // Emulation worker: owns the wasm instance and paces the frame loop to 60 Hz.
-// Messages in:  load {rom}, reset, pause, resume, fast {on}, input {port, buttons, stickX, stickY}
+// Messages in:  load {rom}, reset, pause, resume, mode {mode}, input {port, buttons, stickX, stickY}
 // Messages out: ready {threads}, fatal, error {message}, loaded, frame {width, height, buffer},
 //               audio {rate, buffer}, debug {text}, stats {fps, speed, width, height}
 //
@@ -24,7 +24,7 @@ let rdpThreads = 0;
 let romCopy = null;          // Uint8Array, kept so reset can reload it
 let loaded = false;
 let paused = false;
-let fast = true;            // instruction-stepped CPU (set by the page)
+let mode = 1;               // 0 cycle-accurate, 1 fast, 2 performance (set by the page)
 let loopActive = false;
 let timer = 0;
 let acc = 0;
@@ -155,7 +155,7 @@ function applyInput(port) {
 function start(bytes) {
   stopLoop();
   loaded = false;
-  ex.n64_set_fast(fast ? 1 : 0);
+  ex.n64_set_accuracy(mode);
   if (!loadRom(bytes)) return;
   loaded = true;
   frames = 0;
@@ -264,9 +264,9 @@ self.onmessage = async (e) => {
       paused = false;
       startLoop();
       break;
-    case 'fast':
-      fast = !!msg.on;
-      ex.n64_set_fast(fast ? 1 : 0);
+    case 'mode':
+      mode = msg.mode | 0;
+      ex.n64_set_accuracy(mode);
       break;
     case 'input': {
       const port = msg.port | 0;

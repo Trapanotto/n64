@@ -14,7 +14,13 @@
       <input id="file" type="file" accept=".z64,.n64,.v64" hidden>
       <button id="pause" type="button">Pause</button>
       <button id="reset" type="button">Zur&uuml;cksetzen</button>
-      <label class="toggle" title="CPU instruktionsweise statt zyklengenau emulieren (schneller, minimal ungenauer)"><input id="fast" type="checkbox" checked> Schnellmodus (instruktionsgenau)</label>
+      <label class="toggle">Modus
+        <select id="mode">
+          <option value="0" title="Jeder CPU-Takt exakt; am langsamsten">Zyklengenau</option>
+          <option value="1" title="CPU befehlsweise mit Taktz&auml;hlung" selected>Schnell</option>
+          <option value="2" title="Vereinfachtes Timing; am schnellsten, f&uuml;r anspruchsvolle Spiele">Performance</option>
+        </select>
+      </label>
       <span id="rom-name" class="rom-name"></span>
     </div>
   </header>

@@ -18,8 +18,8 @@ struct Global {
     error: Vec<u8>,
     audio: Vec<i16>,
     debug: Vec<u8>,
-    /// Fast (instruction-stepped) CPU mode, applied to every loaded machine.
-    fast: bool,
+    /// Timing model, applied to every loaded machine.
+    accuracy: Accuracy,
     /// RDP renderer threads, applied to every loaded machine.
     rdp_threads: usize,
 }
@@ -29,7 +29,7 @@ static mut GLOBAL: Global = Global {
     error: Vec::new(),
     audio: Vec::new(),
     debug: Vec::new(),
-    fast: false,
+    accuracy: Accuracy::Cycle,
     rdp_threads: 0,
 };
 
@@ -83,7 +83,7 @@ pub extern "C" fn n64_load_rom(ptr: *const u8, len: usize) -> i32 {
     g.machine = None;
     match N64::new(rom) {
         Ok(mut n64) => {
-            n64.set_accuracy(accuracy(g.fast));
+            n64.set_accuracy(g.accuracy);
             n64.set_rdp_threads(g.rdp_threads);
             g.machine = Some(n64);
             g.error.clear();
@@ -103,23 +103,19 @@ fn set_error(g: &mut Global, msg: &str) {
     g.error = msg.as_bytes().to_vec();
 }
 
-fn accuracy(fast: bool) -> Accuracy {
-    if fast {
-        Accuracy::Fast
-    } else {
-        Accuracy::Cycle
-    }
-}
-
-/// Select the CPU timing model: non-zero = fast (instruction-stepped),
-/// 0 = cycle-accurate pipeline. Applies to the current machine (at the
+/// Select the timing model: 0 = cycle-accurate pipeline, 1 = fast
+/// (instruction-stepped), 2 = performance (approximate timing). Applies to the current machine (at the
 /// next instruction boundary) and to machines loaded later.
 #[no_mangle]
-pub extern "C" fn n64_set_fast(on: i32) {
+pub extern "C" fn n64_set_accuracy(mode: i32) {
     let g = global();
-    g.fast = on != 0;
+    g.accuracy = match mode {
+        0 => Accuracy::Cycle,
+        1 => Accuracy::Fast,
+        _ => Accuracy::Performance,
+    };
     if let Some(m) = g.machine.as_mut() {
-        m.set_accuracy(accuracy(g.fast));
+        m.set_accuracy(g.accuracy);
     }
 }
 
