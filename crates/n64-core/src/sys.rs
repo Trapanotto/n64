@@ -42,6 +42,11 @@ pub struct System {
     /// ISViewer 64 KiB window at 0x13FF_0000.
     pub isv: Vec<u8>,
     pub debug: Vec<u8>,
+    /// `Accuracy::Performance`: the RSP lags behind the CPU; it has run up
+    /// to CPU time `rsp_t` with clock phase `rsp_phase`.
+    pub lazy_rsp: bool,
+    pub rsp_t: u64,
+    pub rsp_phase: u32,
 }
 
 /// What the RSP sees of the rest of the machine.
@@ -160,6 +165,9 @@ impl System {
             sram: vec![0; 0x8000],
             isv: vec![0; 0x1_0000],
             debug: Vec::new(),
+            lazy_rsp: false,
+            rsp_t: 0,
+            rsp_phase: 0,
         };
         s.ev[EV_VI] = s.vi.first_event();
         s.reschedule();
@@ -191,7 +199,11 @@ impl System {
 
     /// Run the RDP if commands are pending; raise the DP interrupt on SYNC_FULL.
     pub fn run_rdp(&mut self) {
-        self.rdp.set_time(rcp_time(self.now));
+        self.run_rdp_at(self.now);
+    }
+
+    fn run_rdp_at(&mut self, t: u64) {
+        self.rdp.set_time(rcp_time(t));
         if self.rdp.pending() && self.rdp.run(&mut self.rdram, &self.rsp.mem()[..0x1000]) {
             self.mi.raise(MI_INTR_DP);
         }
@@ -216,6 +228,44 @@ impl System {
         (host.now, host.phase)
     }
 
+    /// Run a lagging RSP up to `now`. RDP commands it submits are executed
+    /// at the RSP's own time; interrupts and other changes leave MI dirty.
+    pub fn rsp_catch_up(&mut self) {
+        let k = self.now - self.rsp_t;
+        if k == 0 {
+            return;
+        }
+        let dirty = std::mem::take(&mut self.mi.dirty);
+        let mut any = dirty;
+        while !self.rsp.idle() {
+            let left = (self.rsp_phase as u64 + 2 * (self.now - self.rsp_t)) / 3;
+            if left == 0 {
+                break;
+            }
+            let (t, p) = self.rsp_run_timed(left.min(u32::MAX as u64) as u32, self.rsp_t, self.rsp_phase);
+            if !self.mi.dirty {
+                break;
+            }
+            any = true;
+            self.mi.dirty = false;
+            self.run_rdp_at(t);
+            self.mi.dirty = false;
+            self.rsp_t = t;
+            self.rsp_phase = p;
+        }
+        self.rsp_phase = ((self.rsp_phase as u64 + 2 * (self.now - self.rsp_t)) % 3) as u32;
+        self.rsp_t = self.now;
+        self.mi.dirty = any;
+    }
+
+    /// Before the CPU accesses SP or DPC state.
+    #[inline]
+    fn sync_rsp(&mut self) {
+        if self.lazy_rsp {
+            self.rsp_catch_up();
+        }
+    }
+
     /// Advance time to `t` and process due events (used by tests).
     #[cfg(test)]
     pub fn service_at(&mut self, t: u64) {
@@ -237,6 +287,9 @@ impl System {
     }
 
     fn read_slow(&mut self, a: u32) -> u32 {
+        if a >> 21 == 0x40 >> 1 {
+            self.sync_rsp();
+        }
         match a >> 20 {
             0x3F => self.rdram_regs[((a >> 2) & 0xF) as usize],
             0x40 => match (a >> 16) & 0xF {
@@ -300,6 +353,9 @@ impl System {
     }
 
     fn write_slow(&mut self, a: u32, v: u32) {
+        if a >> 21 == 0x40 >> 1 {
+            self.sync_rsp();
+        }
         match a >> 20 {
             0x3F => {
                 // RDRAM register writes go over the same bus and also end repeat mode.

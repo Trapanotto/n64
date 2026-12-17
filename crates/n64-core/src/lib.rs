@@ -52,7 +52,17 @@ pub enum Accuracy {
     /// as a whole and time advances by its cost. Devices may observe the
     /// CPU a few cycles late (an instruction can overshoot an event).
     Fast,
+    /// Like `Fast`, but the RSP runs in batches behind the CPU (see
+    /// [`PERF_QUANTUM`]): it catches up whenever the CPU accesses SP or DPC
+    /// registers or SP memory, before every device event, and at the latest
+    /// after one quantum. The CPU therefore sees RSP interrupts and SP DMA
+    /// results up to a quantum late. Still fully deterministic.
+    Performance,
 }
+
+/// Longest time (CPU cycles) the RSP lags behind the CPU in
+/// [`Accuracy::Performance`].
+pub const PERF_QUANTUM: u64 = 1000;
 
 pub struct N64 {
     cpu: Cpu,
@@ -98,6 +108,7 @@ impl N64 {
         match self.accuracy {
             Accuracy::Cycle => self.step(end),
             Accuracy::Fast => self.step_fast(end),
+            Accuracy::Performance => self.step_perf(end),
         }
     }
 
@@ -114,8 +125,12 @@ impl N64 {
         if accuracy == self.accuracy {
             return;
         }
+        // (Between `run_*` calls the RSP has always caught up.)
+        self.sys.lazy_rsp = accuracy == Accuracy::Performance;
+        self.sys.rsp_t = self.sys.now;
         match accuracy {
-            Accuracy::Fast => {
+            Accuracy::Fast | Accuracy::Performance if self.accuracy != Accuracy::Cycle => {}
+            Accuracy::Fast | Accuracy::Performance => {
                 while !self.cpu.pipeline_drained() {
                     let end = self.sys.now + 1;
                     self.step(end);
@@ -159,6 +174,49 @@ impl N64 {
             }
         }
         self.rsp_phase = phase;
+        if self.sys.mi.dirty || self.sys.now >= self.sys.next_event {
+            self.service();
+        }
+    }
+
+    /// `step_fast` with the RSP running in batches (`Accuracy::Performance`).
+    fn step_perf(&mut self, end: u64) {
+        let limit = end.min(self.sys.next_event);
+        let cpu = &mut self.cpu;
+        let sys = &mut self.sys;
+        sys.rsp_t = sys.now;
+        sys.rsp_phase = self.rsp_phase;
+        while sys.now < limit {
+            let qend = limit.min(sys.now + PERF_QUANTUM);
+            while sys.now < qend {
+                sys.now += cpu.step_instr(sys) as u64;
+                if sys.mi.dirty {
+                    break;
+                }
+                let k = cpu.fast_idle_budget(limit.saturating_sub(sys.now));
+                if k != 0 {
+                    sys.rsp_catch_up();
+                    if sys.mi.dirty {
+                        break;
+                    }
+                    // The CPU only waits: run the RSP until it does something.
+                    let mut phase = sys.rsp_phase;
+                    let done = rsp_only(sys, &mut phase, k);
+                    cpu.skip_fast_idle(done);
+                    sys.now += done;
+                    sys.rsp_phase = phase;
+                    sys.rsp_t = sys.now;
+                    if sys.mi.dirty {
+                        break;
+                    }
+                }
+            }
+            sys.rsp_catch_up();
+            if sys.mi.dirty {
+                break;
+            }
+        }
+        self.rsp_phase = sys.rsp_phase;
         if self.sys.mi.dirty || self.sys.now >= self.sys.next_event {
             self.service();
         }

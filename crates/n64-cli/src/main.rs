@@ -20,6 +20,7 @@ struct Args {
     until_text: Option<String>,
     quiet: bool,
     fast: bool,
+    performance: bool,
     /// Scripted controller-1 input: (first frame, buttons, frames held).
     presses: Vec<(u64, u16, u64)>,
     /// Write "frame cycles hash" for every frame to this file.
@@ -31,7 +32,7 @@ struct Args {
 }
 
 fn usage() -> &'static str {
-    "usage: n64-cli <rom> [--frames N] [--screenshot out.png] [--screenshot-every K] [--until-text STR] [--quiet] [--fast] [--press FRAME:BUTTONS[:HOLD]]... [--frame-hashes FILE] [--marks F1,F2,...] [--rdp-threads N]"
+    "usage: n64-cli <rom> [--frames N] [--screenshot out.png] [--screenshot-every K] [--until-text STR] [--quiet] [--fast | --performance] [--press FRAME:BUTTONS[:HOLD]]... [--frame-hashes FILE] [--marks F1,F2,...] [--rdp-threads N]"
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -44,6 +45,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         until_text: None,
         quiet: false,
         fast: false,
+        performance: false,
         presses: Vec::new(),
         frame_hashes: None,
         marks: Vec::new(),
@@ -73,6 +75,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--until-text" => args.until_text = Some(value("--until-text")?),
             "--quiet" => args.quiet = true,
             "--fast" => args.fast = true,
+            "--performance" => args.performance = true,
             "--press" => {
                 let v = value("--press")?;
                 args.presses.push(parse_press(&v)?);
@@ -130,7 +133,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if args.fast {
+    if args.performance {
+        n64.set_accuracy(Accuracy::Performance);
+    } else if args.fast {
         n64.set_accuracy(Accuracy::Fast);
     }
     n64.set_rdp_threads(args.rdp_threads);
