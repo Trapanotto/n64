@@ -87,7 +87,7 @@ impl Vi {
 
     /// Convert the latched field to RGBA8888.
     /// TODO: anti-aliasing / divot filters, gamma, dither, sub-pixel offsets.
-    fn render(&mut self, rdram: &[u8]) {
+    fn render(&mut self, ram: &mut n64_rdp::Rdram) {
         let r = self.latched;
         let ty = r[0] & 3;
         let (hs, he) = ((r[9] >> 16) & 0x3FF, r[9] & 0x3FF);
@@ -125,6 +125,12 @@ impl Vi {
         }
         let stride = if r[2] & 0xFFF != 0 { (r[2] & 0xFFF) as usize } else { w as usize };
         let origin = (r[1] & 0xFFFFFF) as usize;
+        // Only the bytes actually shown are borrowed (and waited for, if
+        // the RDP still has to render into them).
+        let len = ram.len();
+        let lo = origin.min(len);
+        let hi = (origin + ((h as usize - 1) * stride + w as usize) * bpp).min(len).max(lo);
+        let rdram = ram.slice(lo, hi - lo);
         let mut o = 0usize;
         for y in 0..h as usize {
             let row = origin + y * stride * bpp;
@@ -132,9 +138,12 @@ impl Vi {
                 let a = row + x * bpp;
                 let px = &mut self.frame[o..o + 4];
                 o += 4;
-                if a + bpp > rdram.len() {
+                if a + bpp > len {
                     px.copy_from_slice(&[0, 0, 0, 255]);
-                } else if bpp == 2 {
+                    continue;
+                }
+                let a = a - lo;
+                if bpp == 2 {
                     let p = ((rdram[a] as u32) << 8) | rdram[a + 1] as u32;
                     let (cr, cg, cb) = ((p >> 11) & 31, (p >> 6) & 31, (p >> 1) & 31);
                     px[0] = ((cr << 3) | (cr >> 2)) as u8;
@@ -205,7 +214,7 @@ impl System {
             if !vi.latch_valid {
                 vi.latched = vi.regs;
             }
-            vi.render(&self.rdram);
+            vi.render(&mut self.rdram);
             vi.latch_valid = false;
             vi.frame_done = true;
         }

@@ -8,7 +8,9 @@
 //! 4x4 sub-pixel grid: x offsets {0, 2}/4 on even sub-scanlines and {1, 3}/4
 //! on odd ones.
 
-use crate::{sext, PrimState, Rdp};
+use crate::mem::Mem;
+use crate::render::Renderer;
+use crate::{sext, PrimState, Scissor};
 
 /// Attribute indices.
 pub(crate) const A_S: usize = 4;
@@ -26,7 +28,7 @@ pub(crate) struct LineEdges {
 
 impl LineEdges {
     #[inline]
-    fn bounds(&self) -> (i32, i32, i32, i32) {
+    pub(crate) fn bounds(&self) -> (i32, i32, i32, i32) {
         // (min left, max right, max left, min right) over valid sub-lines
         let (mut minl, mut maxr, mut maxl, mut minr) = (i32::MAX, i32::MIN, i32::MIN, i32::MAX);
         for s in 0..4 {
@@ -60,30 +62,153 @@ impl LineEdges {
     }
 }
 
-impl Rdp {
-    #[inline]
-    fn field_skip(&self, line: i32) -> bool {
-        self.scissor.field && ((line & 1) != 0) != self.scissor.odd
-    }
+/// Edge parameters of a triangle command.
+pub(crate) struct TriGeom {
+    flip: bool,
+    yl: i32,
+    ym: i32,
+    yh: i32,
+    xl: i64,
+    xh: i64,
+    xm: i64,
+    step_h: i64,
+    step_m: i64,
+    step_l: i64,
+}
 
+impl TriGeom {
+    pub(crate) fn new(c: &[u64]) -> Self {
+        let w0 = c[0];
+        Self {
+            flip: (w0 >> 55) & 1 != 0,
+            yl: sext(w0 >> 32, 14),
+            ym: sext(w0 >> 16, 14),
+            yh: sext(w0, 14),
+            xl: (c[1] >> 32) as i32 as i64,
+            xh: (c[2] >> 32) as i32 as i64,
+            xm: (c[3] >> 32) as i32 as i64,
+            step_l: ((c[1] as i32) >> 2) as i64,
+            step_h: ((c[2] as i32) >> 2) as i64,
+            step_m: ((c[3] as i32) >> 2) as i64,
+        }
+    }
+}
+
+#[inline(always)]
+fn field_skip(sc: &Scissor, line: i32) -> bool {
+    sc.field && ((line & 1) != 0) != sc.odd
+}
+
+/// Walk the scanlines of a triangle: calls `f(line, edges)` for every
+/// scanline (in increasing order) that `own` accepts and that has a covered
+/// sub-scanline. Shared by the renderer and the front end's work model.
+#[inline(always)]
+pub(crate) fn walk_tri(g: &TriGeom, sc: &Scissor, own: impl Fn(i32) -> bool, mut f: impl FnMut(i32, &LineEdges)) {
+    let ystart = g.yh & !3;
+    let ytop = g.yh.max(sc.yh);
+    let ybot = g.yl.min(sc.yl);
+    if ytop >= ybot || sc.xh >= sc.xl {
+        return;
+    }
+    for line in (ytop >> 2)..=((ybot - 1) >> 2) {
+        if field_skip(sc, line) || !own(line) {
+            continue;
+        }
+        let mut e = LineEdges::default();
+        for s in 0..4 {
+            let k = line * 4 + s as i32;
+            if k < ytop || k >= ybot {
+                continue;
+            }
+            let xmaj = g.xh + g.step_h * (k - ystart) as i64;
+            let xmin = if k < g.ym {
+                g.xm + g.step_m * (k - ystart) as i64
+            } else {
+                g.xl + g.step_l * (k - g.ym) as i64
+            };
+            let (l, r) = if g.flip { (xmaj, xmin) } else { (xmin, xmaj) };
+            let lq = (l >> 14).clamp(sc.xh as i64, sc.xl as i64) as i32;
+            let rq = (r >> 14).clamp(sc.xh as i64, sc.xl as i64) as i32;
+            if lq < rq {
+                e.l[s] = lq;
+                e.r[s] = rq;
+                e.valid |= 1 << s;
+            }
+        }
+        if e.valid == 0 {
+            continue;
+        }
+        f(line, &e);
+    }
+}
+
+/// Walk the scanlines of a rectangle (coordinates in quarter pixels):
+/// calls `f(line, px0, px1, edges)` for every scanline `own` accepts.
+/// In Fill / Copy mode (`cycle_type >= 2`) the edges are unused.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn walk_rect(
+    sc: &Scissor,
+    cycle_type: u8,
+    xh: i32,
+    yh: i32,
+    xl: i32,
+    yl: i32,
+    own: impl Fn(i32) -> bool,
+    mut f: impl FnMut(i32, i32, i32, &LineEdges),
+) {
+    if cycle_type >= 2 {
+        // Fill / Copy: bottom-right inclusive, whole pixels.
+        let px0 = (xh >> 2).max((sc.xh + 3) >> 2);
+        let px1 = (xl >> 2).min((sc.xl - 1) >> 2);
+        let ly0 = (yh >> 2).max((sc.yh + 3) >> 2);
+        let ly1 = (yl >> 2).min((sc.yl - 1) >> 2);
+        if px0 > px1 || ly0 > ly1 {
+            return;
+        }
+        let e = LineEdges::default();
+        for line in ly0..=ly1 {
+            if field_skip(sc, line) || !own(line) {
+                continue;
+            }
+            f(line, px0, px1, &e);
+        }
+        return;
+    }
+    let ytop = yh.max(sc.yh);
+    let ybot = yl.min(sc.yl);
+    let lq = xh.max(sc.xh);
+    let rq = xl.min(sc.xl);
+    if ytop >= ybot || lq >= rq {
+        return;
+    }
+    for line in (ytop >> 2)..=((ybot - 1) >> 2) {
+        if field_skip(sc, line) || !own(line) {
+            continue;
+        }
+        let mut e = LineEdges::default();
+        for s in 0..4 {
+            let k = line * 4 + s as i32;
+            if k >= ytop && k < ybot {
+                e.l[s] = lq;
+                e.r[s] = rq;
+                e.valid |= 1 << s;
+            }
+        }
+        f(line, lq >> 2, (rq - 1) >> 2, &e);
+    }
+}
+
+impl Renderer {
     /// Triangle commands 0x08..=0x0F.
-    pub(crate) fn triangle(&mut self, rdram: &mut [u8], c: &[u64], op: u8) {
+    pub(crate) fn triangle(&mut self, m: &Mem, c: &[u64], op: u8) {
         let shade = op & 4 != 0;
         let tex = op & 2 != 0;
         let zb = op & 1 != 0;
         let w0 = c[0];
-        let flip = (w0 >> 55) & 1 != 0;
         let max_level = ((w0 >> 51) & 7) as u8;
         let tile = ((w0 >> 48) & 7) as u8;
-        let yl = sext(w0 >> 32, 14);
-        let ym = sext(w0 >> 16, 14);
-        let yh = sext(w0, 14);
-        let xl = (c[1] >> 32) as i32 as i64;
-        let dxldy = c[1] as i32;
-        let xh = (c[2] >> 32) as i32 as i64;
-        let dxhdy = c[2] as i32;
-        let xm = (c[3] >> 32) as i32 as i64;
-        let dxmdy = c[3] as i32;
+        let g = TriGeom::new(c);
 
         let mut a0 = [0i32; 8];
         let mut dx = [0i32; 8];
@@ -127,51 +252,18 @@ impl Rdp {
         self.prim = PrimState { dx, dy, tile, max_level, dzpix, rect: false };
 
         let sc = self.scissor;
-        let ystart = yh & !3;
-        let ytop = yh.max(sc.yh);
-        let ybot = yl.min(sc.yl);
-        if ytop >= ybot || sc.xh >= sc.xl {
-            return;
-        }
-        let step_h = (dxhdy >> 2) as i64;
-        let step_m = (dxmdy >> 2) as i64;
-        let step_l = (dxldy >> 2) as i64;
+        let ystart = g.yh & !3;
         let fill_or_copy = self.om.cycle_type >= 2;
-        for line in (ytop >> 2)..=((ybot - 1) >> 2) {
-            if self.field_skip(line) {
-                continue;
-            }
-            let mut e = LineEdges::default();
-            for s in 0..4 {
-                let k = line * 4 + s as i32;
-                if k < ytop || k >= ybot {
-                    continue;
-                }
-                let xmaj = xh + step_h * (k - ystart) as i64;
-                let xmin = if k < ym {
-                    xm + step_m * (k - ystart) as i64
-                } else {
-                    xl + step_l * (k - ym) as i64
-                };
-                let (l, r) = if flip { (xmaj, xmin) } else { (xmin, xmaj) };
-                let lq = (l >> 14).clamp(sc.xh as i64, sc.xl as i64) as i32;
-                let rq = (r >> 14).clamp(sc.xh as i64, sc.xl as i64) as i32;
-                if lq < rq {
-                    e.l[s] = lq;
-                    e.r[s] = rq;
-                    e.valid |= 1 << s;
-                }
-            }
-            if e.valid == 0 {
-                continue;
-            }
+        let (bk, bi) = (self.band_k, self.band_i);
+        let own = move |line: i32| bk == 1 || (line as u32) % bk == bi;
+        walk_tri(&g, &sc, own, |line, e| {
             let (minl, maxr, _, _) = e.bounds();
             let px0 = minl >> 2;
             let px1 = (maxr - 1) >> 2;
             // Attributes at the first pixel of the span: value on the major
             // edge at the top of this scanline, stepped along X to px0.
             let ly = (line - (ystart >> 2)) as i64;
-            let xmaj_line = xh + step_h * (line * 4 - ystart) as i64;
+            let xmaj_line = g.xh + g.step_h * (line * 4 - ystart) as i64;
             let off = ((px0 as i64) << 16) - xmaj_line;
             let mut a = [0i32; 8];
             for i in 0..8 {
@@ -179,64 +271,70 @@ impl Rdp {
             }
             if fill_or_copy {
                 if self.om.cycle_type == 3 {
-                    self.fill_span(rdram, line, px0, px1);
+                    self.fill_span(m, line, px0, px1);
                 } else {
-                    self.copy_span_tri(rdram, line, px0, px1, &a);
+                    self.copy_span_tri(m, line, px0, px1, &a);
                 }
             } else {
-                self.render_span(rdram, line, px0, px1, &e, &mut a);
+                self.render_span(m, line, px0, px1, e, &mut a);
             }
-        }
+        });
     }
 
     /// Walk one span in 1/2-cycle mode.
-    fn render_span(&mut self, rdram: &mut [u8], y: i32, px0: i32, px1: i32, e: &LineEdges, a: &mut [i32; 8]) {
-        let cost = if self.om.cycle_type == 1 { 2 } else { 1 };
-        self.work = self.work.wrapping_add(((px1 - px0 + 1).max(0) as u32) * cost);
+    fn render_span(&mut self, m: &Mem, y: i32, px0: i32, px1: i32, e: &LineEdges, a: &mut [i32; 8]) {
         // Dispatch to a loop specialised on the main per-mode switches.
         let cconst = self.span_const_comb();
         let k = cconst.unwrap_or([0; 4]);
-        match (self.om.cycle_type == 1, cconst.is_some(), self.om.z_compare) {
-            (false, false, false) => self.span_loop::<false, false, false>(rdram, y, px0, px1, e, a, k),
-            (false, false, true) => self.span_loop::<false, false, true>(rdram, y, px0, px1, e, a, k),
-            (false, true, false) => self.span_loop::<false, true, false>(rdram, y, px0, px1, e, a, k),
-            (false, true, true) => self.span_loop::<false, true, true>(rdram, y, px0, px1, e, a, k),
-            (true, false, false) => self.span_loop::<true, false, false>(rdram, y, px0, px1, e, a, k),
-            (true, false, true) => self.span_loop::<true, false, true>(rdram, y, px0, px1, e, a, k),
-            (true, true, false) => self.span_loop::<true, true, false>(rdram, y, px0, px1, e, a, k),
-            (true, true, true) => self.span_loop::<true, true, true>(rdram, y, px0, px1, e, a, k),
+        let drawn = match (self.om.cycle_type == 1, cconst.is_some(), self.om.z_compare) {
+            (false, false, false) => self.span_loop::<false, false, false>(m, y, px0, px1, e, a, k),
+            (false, false, true) => self.span_loop::<false, false, true>(m, y, px0, px1, e, a, k),
+            (false, true, false) => self.span_loop::<false, true, false>(m, y, px0, px1, e, a, k),
+            (false, true, true) => self.span_loop::<false, true, true>(m, y, px0, px1, e, a, k),
+            (true, false, false) => self.span_loop::<true, false, false>(m, y, px0, px1, e, a, k),
+            (true, false, true) => self.span_loop::<true, false, true>(m, y, px0, px1, e, a, k),
+            (true, true, false) => self.span_loop::<true, true, false>(m, y, px0, px1, e, a, k),
+            (true, true, true) => self.span_loop::<true, true, true>(m, y, px0, px1, e, a, k),
+        };
+        if drawn {
+            // The COMBINED slot now holds this line's last pixel.
+            self.comb_stamp = (self.prim_seq << 12) | (y as u64 & 0xFFF);
         }
     }
 
     /// Span loop for `pixel` with TWO = 2-cycle mode, CC = constant
-    /// combiner output `cconst`, ZC = Z compare enabled.
+    /// combiner output `cconst`, ZC = Z compare enabled. Returns whether any
+    /// pixel was processed.
     #[allow(clippy::too_many_arguments)]
     fn span_loop<const TWO: bool, const CC: bool, const ZC: bool>(
         &mut self,
-        rdram: &mut [u8],
+        mem: &Mem,
         y: i32,
         px0: i32,
         px1: i32,
         e: &LineEdges,
         a: &mut [i32; 8],
         cconst: [i32; 4],
-    ) {
+    ) -> bool {
         let (_, _, maxl, minr) = e.bounds();
         let all = e.valid == 0xF;
         let dx = self.prim.dx;
+        let mut drawn = false;
         for px in px0..=px1 {
             let m = if all && px * 4 >= maxl && px * 4 + 4 <= minr { 0xFF } else { e.mask(px) };
             if m != 0 {
-                self.pixel::<TWO, CC, ZC>(rdram, px, y, m, a, cconst);
+                drawn = true;
+                self.pixel::<TWO, CC, ZC>(mem, px, y, m, a, cconst);
             }
             for i in 0..8 {
                 a[i] = a[i].wrapping_add(dx[i]);
             }
         }
+        drawn
     }
 
     /// Fill Rectangle (0x36).
-    pub(crate) fn fill_rect(&mut self, rdram: &mut [u8], w: u64) {
+    pub(crate) fn fill_rect(&mut self, m: &Mem, w: u64) {
         let xl = ((w >> 44) & 0xFFF) as i32;
         let yl = ((w >> 32) & 0xFFF) as i32;
         let xh = ((w >> 12) & 0xFFF) as i32;
@@ -244,11 +342,11 @@ impl Rdp {
         let mut p = PrimState { rect: true, ..Default::default() };
         p.dzpix = 0;
         self.prim = p;
-        self.rect(rdram, xh, yh, xl, yl, [0; 8], None);
+        self.rect(m, xh, yh, xl, yl, [0; 8], None);
     }
 
     /// Texture Rectangle (0x24) and Texture Rectangle Flip (0x25).
-    pub(crate) fn tex_rect(&mut self, rdram: &mut [u8], w0: u64, w1: u64, flip: bool) {
+    pub(crate) fn tex_rect(&mut self, m: &Mem, w0: u64, w1: u64, flip: bool) {
         let xl = ((w0 >> 44) & 0xFFF) as i32;
         let yl = ((w0 >> 32) & 0xFFF) as i32;
         let tile = ((w0 >> 24) & 7) as u8;
@@ -274,13 +372,13 @@ impl Rdp {
         let mut a = [0i32; 8];
         a[A_S] = s << 16;
         a[A_T] = t << 16;
-        self.rect(rdram, xh, yh, xl, yl, a, Some(tile));
+        self.rect(m, xh, yh, xl, yl, a, Some(tile));
     }
 
     /// Common rectangle rasterisation. `a` holds attributes at the pixel
     /// (xh >> 2, yh >> 2); steps come from `self.prim`.
     #[allow(clippy::too_many_arguments)]
-    fn rect(&mut self, rdram: &mut [u8], xh: i32, yh: i32, xl: i32, yl: i32, a: [i32; 8], tex_tile: Option<u8>) {
+    fn rect(&mut self, m: &Mem, xh: i32, yh: i32, xl: i32, yl: i32, a: [i32; 8], tex_tile: Option<u8>) {
         let sc = self.scissor;
         let x0 = xh >> 2;
         let y0 = yh >> 2;
@@ -293,64 +391,32 @@ impl Rdp {
             }
             r
         };
-        if self.om.cycle_type >= 2 {
-            // Fill / Copy: bottom-right inclusive, whole pixels.
-            let px0 = x0.max((sc.xh + 3) >> 2);
-            let px1 = (xl >> 2).min((sc.xl - 1) >> 2);
-            let ly0 = y0.max((sc.yh + 3) >> 2);
-            let ly1 = (yl >> 2).min((sc.yl - 1) >> 2);
-            if px0 > px1 || ly0 > ly1 {
-                return;
-            }
-            for line in ly0..=ly1 {
-                if self.field_skip(line) {
-                    continue;
-                }
-                if self.om.cycle_type == 3 {
-                    self.fill_span(rdram, line, px0, px1);
-                } else if let Some(tile) = tex_tile {
+        let (bk, bi) = (self.band_k, self.band_i);
+        let own = move |line: i32| bk == 1 || (line as u32) % bk == bi;
+        let ct = self.om.cycle_type;
+        walk_rect(&sc, ct, xh, yh, xl, yl, own, |line, px0, px1, e| {
+            if ct == 3 {
+                self.fill_span(m, line, px0, px1);
+            } else if ct == 2 {
+                if let Some(tile) = tex_tile {
                     let start = at(px0, line);
-                    self.copy_span(rdram, line, px0, px1, start, tile);
+                    self.copy_span(m, line, px0, px1, start, tile);
                 }
+            } else {
+                let mut start = at(px0, line);
+                self.render_span(m, line, px0, px1, e, &mut start);
             }
-            return;
-        }
-        let ytop = yh.max(sc.yh);
-        let ybot = yl.min(sc.yl);
-        let lq = xh.max(sc.xh);
-        let rq = xl.min(sc.xl);
-        if ytop >= ybot || lq >= rq {
-            return;
-        }
-        for line in (ytop >> 2)..=((ybot - 1) >> 2) {
-            if self.field_skip(line) {
-                continue;
-            }
-            let mut e = LineEdges::default();
-            for s in 0..4 {
-                let k = line * 4 + s as i32;
-                if k >= ytop && k < ybot {
-                    e.l[s] = lq;
-                    e.r[s] = rq;
-                    e.valid |= 1 << s;
-                }
-            }
-            let px0 = lq >> 2;
-            let px1 = (rq - 1) >> 2;
-            let mut start = at(px0, line);
-            self.render_span(rdram, line, px0, px1, &e, &mut start);
-        }
+        });
     }
 
     /// Fill mode span: writes the fill colour directly.
-    pub(crate) fn fill_span(&mut self, rdram: &mut [u8], y: i32, px0: i32, px1: i32) {
+    pub(crate) fn fill_span(&mut self, m: &Mem, y: i32, px0: i32, px1: i32) {
         if px1 < px0 || y < 0 || px0 < 0 {
             return;
         }
         let img = self.color_img;
         let row = (y as u32).wrapping_mul(img.width);
         let fc = self.fill_color;
-        self.work = self.work.wrapping_add(((px1 - px0 + 1) as u32).div_ceil(4));
         match img.size {
             2 => {
                 // Fast path: the span maps to one contiguous in-range run of
@@ -362,11 +428,11 @@ impl Rdp {
                 if first <= last && a1 < 1 << 32 && a0 >> 24 == a1 >> 24 {
                     let start = (a0 as u32 & 0x00FF_FFFE) as usize;
                     let n = (px1 - px0 + 1) as usize;
-                    if start + n * 2 <= rdram.len() && (start >> 1) + n <= self.hidden.len() {
+                    #[cfg(feature = "audit")]
+                    m.audit(start as u32, n as u32 * 2, true);
+                    if let Some((dst, hid)) = m.span16(start, n) {
                         let hi = (fc >> 16) as u16;
                         let lo = fc as u16;
-                        let dst = &mut rdram[start..start + n * 2];
-                        let hid = &mut self.hidden[start >> 1..(start >> 1) + n];
                         for (k, (d, h)) in dst.chunks_exact_mut(2).zip(hid.iter_mut()).enumerate() {
                             let v = if (start + k * 2) & 2 == 0 { hi } else { lo };
                             d.copy_from_slice(&v.to_be_bytes());
@@ -378,26 +444,20 @@ impl Rdp {
                 for x in px0..=px1 {
                     let addr = img.addr.wrapping_add(row.wrapping_add(x as u32) * 2) & 0x00FF_FFFE;
                     let v = if addr & 2 == 0 { fc >> 16 } else { fc & 0xFFFF } as u16;
-                    let i = addr as usize;
-                    if let Some(s) = rdram.get_mut(i..i + 2) {
-                        s.copy_from_slice(&v.to_be_bytes());
-                        if let Some(h) = self.hidden.get_mut(i >> 1) {
-                            *h = if v & 1 != 0 { 3 } else { 0 };
-                        }
-                    }
+                    m.put16h(addr as usize, v, if v & 1 != 0 { 3 } else { 0 });
                 }
             }
             3 => {
                 for x in px0..=px1 {
                     let addr = img.addr.wrapping_add(row.wrapping_add(x as u32) * 4);
-                    crate::wr32(rdram, addr, fc);
+                    m.wr32(addr, fc);
                 }
             }
             1 => {
                 for x in px0..=px1 {
                     let addr = img.addr.wrapping_add(row.wrapping_add(x as u32));
                     let v = (fc >> (24 - 8 * (addr & 3))) as u8;
-                    crate::wr8(rdram, addr, v);
+                    m.wr8(addr, v);
                 }
             }
             _ => {}
@@ -405,25 +465,24 @@ impl Rdp {
     }
 
     /// Copy mode span for rectangles. `a` = attributes at px0.
-    fn copy_span(&mut self, rdram: &mut [u8], y: i32, px0: i32, px1: i32, a: [i32; 8], tile: u8) {
+    fn copy_span(&mut self, m: &Mem, y: i32, px0: i32, px1: i32, a: [i32; 8], tile: u8) {
         let dxs = self.prim.dx[A_S];
         let dxt = self.prim.dx[A_T];
         let (mut s, mut t) = (a[A_S], a[A_T]);
         for x in px0..=px1 {
-            self.copy_pixel(rdram, x, y, s >> 16, t >> 16, tile);
+            self.copy_pixel(m, x, y, s >> 16, t >> 16, tile);
             s = s.wrapping_add(dxs);
             t = t.wrapping_add(dxt);
         }
-        self.work = self.work.wrapping_add(((px1 - px0 + 1).max(0) as u32).div_ceil(4));
     }
 
     /// Copy mode span for triangles (non-perspective S/T).
-    fn copy_span_tri(&mut self, rdram: &mut [u8], y: i32, px0: i32, px1: i32, a: &[i32; 8]) {
+    fn copy_span_tri(&mut self, m: &Mem, y: i32, px0: i32, px1: i32, a: &[i32; 8]) {
         let tile = self.prim.tile;
         let mut a = *a;
         let dx = self.prim.dx;
         for x in px0..=px1 {
-            self.copy_pixel(rdram, x, y, a[A_S] >> 16, a[A_T] >> 16, tile);
+            self.copy_pixel(m, x, y, a[A_S] >> 16, a[A_T] >> 16, tile);
             a[A_S] = a[A_S].wrapping_add(dx[A_S]);
             a[A_T] = a[A_T].wrapping_add(dx[A_T]);
         }
@@ -431,7 +490,7 @@ impl Rdp {
 
     /// Copy one texel (s, t in s10.5) to the framebuffer.
     #[inline(always)]
-    fn copy_pixel(&mut self, rdram: &mut [u8], x: i32, y: i32, s: i32, t: i32, tile: u8) {
+    fn copy_pixel(&mut self, m: &Mem, x: i32, y: i32, s: i32, t: i32, tile: u8) {
         if x < 0 || y < 0 {
             return;
         }
@@ -454,17 +513,11 @@ impl Rdp {
                     return;
                 }
                 let addr = img.addr.wrapping_add(idx * 2) & 0x00FF_FFFE;
-                let i = addr as usize;
-                if let Some(sl) = rdram.get_mut(i..i + 2) {
-                    sl.copy_from_slice(&v16.to_be_bytes());
-                    if let Some(h) = self.hidden.get_mut(i >> 1) {
-                        *h = if v16 & 1 != 0 { 3 } else { 0 };
-                    }
-                }
+                m.put16h(addr as usize, v16, if v16 & 1 != 0 { 3 } else { 0 });
             }
             1 => {
                 let b = if is32 { v >> 24 } else { v >> 8 } as u8;
-                crate::wr8(rdram, img.addr.wrapping_add(idx), b);
+                m.wr8(img.addr.wrapping_add(idx), b);
             }
             3 => {
                 let v32 = if is32 {
@@ -476,7 +529,7 @@ impl Rdp {
                 if self.om.alpha_compare && v32 & 0xFF == 0 {
                     return;
                 }
-                crate::wr32(rdram, img.addr.wrapping_add(idx * 4), v32);
+                m.wr32(img.addr.wrapping_add(idx * 4), v32);
             }
             _ => {}
         }

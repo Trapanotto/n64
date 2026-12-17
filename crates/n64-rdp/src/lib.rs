@@ -1,23 +1,44 @@
 //! Reality Display Processor — pixel-accurate software LLE renderer plus the
 //! DP command (DPC) register block.
 //!
-//! The public signatures of [`Rdp::new`], [`Rdp::reset`], [`Rdp::read_reg`],
-//! [`Rdp::write_reg`], [`Rdp::pending`] and [`Rdp::run`] are the fixed
-//! contract used by `n64-core`.
-//!
 //! Module layout:
-//! - `lib.rs`    DPC registers, command FIFO, command decoding / state setters
+//! - `lib.rs`    DPC registers, command FIFO, counters and the work model
+//! - `front.rs`  front-end state: work per command, RDRAM ranges touched
+//! - `render.rs` renderer state and command execution
 //! - `raster.rs` triangle edge walker, rectangles, span setup, fill/copy spans
 //! - `pixel.rs`  colour combiner, alpha/coverage, Z buffer, blender, FB I/O
 //! - `tmem.rs`   TMEM loads (block/tile/TLUT) and texel fetch / filtering
 //! - `tables.rs` dither matrices, Z compression, reciprocal table
+//! - `mem.rs`    RDRAM shared with renderer threads, hazard tracking
+//! - `pool.rs`   renderer worker threads (scanline split), `sync.rs` waits
+//!
+//! Commands are executed "at submission" ([`Rdp::run`]): every value the
+//! rest of the machine can observe (registers, counters, RDRAM) is the same
+//! whether the renderer runs inline or on worker threads
+//! ([`Rdp::set_threads`]).
 
+mod front;
+mod mem;
 mod pixel;
+#[cfg(mt)]
+mod pool;
 mod raster;
+mod render;
+#[cfg(mt)]
+mod sync;
 mod tables;
 mod tmem;
 #[cfg(test)]
 mod tests;
+
+pub use mem::Rdram;
+#[cfg(all(mt, target_arch = "wasm32"))]
+pub use pool::worker_main;
+
+use front::Front;
+use mem::Mem;
+use render::Renderer;
+
 
 /// MI interrupt bit raised by [`Rdp::run`] returning true.
 pub const MI_INTR: u32 = n64_common::MI_INTR_DP;
@@ -82,22 +103,22 @@ pub(crate) const S_LOD: u8 = 19;
 pub(crate) const S_PLOD: u8 = 20;
 pub(crate) const NSLOTS: usize = 21;
 
-const RGB_SUB_A: [u8; 16] = [
+pub(crate) const RGB_SUB_A: [u8; 16] = [
     S_COMB, S_TEX0, S_TEX1, S_PRIM, S_SHADE, S_ENV, S_ONE, S_NOISE, S_ZERO, S_ZERO, S_ZERO, S_ZERO,
     S_ZERO, S_ZERO, S_ZERO, S_ZERO,
 ];
-const RGB_SUB_B: [u8; 16] = [
+pub(crate) const RGB_SUB_B: [u8; 16] = [
     S_COMB, S_TEX0, S_TEX1, S_PRIM, S_SHADE, S_ENV, S_KCEN, S_K4, S_ZERO, S_ZERO, S_ZERO, S_ZERO,
     S_ZERO, S_ZERO, S_ZERO, S_ZERO,
 ];
-const RGB_MUL: [u8; 32] = [
+pub(crate) const RGB_MUL: [u8; 32] = [
     S_COMB, S_TEX0, S_TEX1, S_PRIM, S_SHADE, S_ENV, S_KSCALE, S_COMB_A, S_TEX0_A, S_TEX1_A,
     S_PRIM_A, S_SHADE_A, S_ENV_A, S_LOD, S_PLOD, S_K5, S_ZERO, S_ZERO, S_ZERO, S_ZERO, S_ZERO,
     S_ZERO, S_ZERO, S_ZERO, S_ZERO, S_ZERO, S_ZERO, S_ZERO, S_ZERO, S_ZERO, S_ZERO, S_ZERO,
 ];
-const RGB_ADD: [u8; 8] = [S_COMB, S_TEX0, S_TEX1, S_PRIM, S_SHADE, S_ENV, S_ONE, S_ZERO];
-const ALPHA_ABD: [u8; 8] = [S_COMB, S_TEX0, S_TEX1, S_PRIM, S_SHADE, S_ENV, S_ONE, S_ZERO];
-const ALPHA_MUL: [u8; 8] = [S_LOD, S_TEX0, S_TEX1, S_PRIM, S_SHADE, S_ENV, S_PLOD, S_ZERO];
+pub(crate) const RGB_ADD: [u8; 8] = [S_COMB, S_TEX0, S_TEX1, S_PRIM, S_SHADE, S_ENV, S_ONE, S_ZERO];
+pub(crate) const ALPHA_ABD: [u8; 8] = [S_COMB, S_TEX0, S_TEX1, S_PRIM, S_SHADE, S_ENV, S_ONE, S_ZERO];
+pub(crate) const ALPHA_MUL: [u8; 8] = [S_LOD, S_TEX0, S_TEX1, S_PRIM, S_SHADE, S_ENV, S_PLOD, S_ZERO];
 
 /// Per-tile descriptor (Set Tile / Set Tile Size).
 #[derive(Clone, Copy, Default, Debug)]
@@ -209,6 +230,7 @@ pub(crate) struct PrimState {
     pub rect: bool,
 }
 
+
 pub struct Rdp {
     // DPC registers
     start: u32,
@@ -230,38 +252,15 @@ pub struct Rdp {
     cmd: [u64; 32],
     cmd_n: usize,
     cmd_len: usize,
-    /// Work estimate accumulated during rendering (folded into CLOCK).
-    pub(crate) work: u32,
-
-    // Rendering state
-    pub(crate) tiles: [Tile; 8],
-    pub(crate) om: Modes,
-    pub(crate) cc: Combine,
-    pub(crate) inp: [[i32; 4]; NSLOTS],
-    pub(crate) fill_color: u32,
-    pub(crate) fog: [i32; 4],
-    pub(crate) blend_color: [i32; 4],
-    pub(crate) prim_lod_min: i32,
-    pub(crate) prim_z: u32,
-    pub(crate) prim_dz: u32,
-    pub(crate) key_width: [i32; 3],
-    pub(crate) key_center: [i32; 3],
-    pub(crate) key_scale: [i32; 3],
-    pub(crate) k: [i32; 6],
-    pub(crate) scissor: Scissor,
-    pub(crate) color_img: Image,
-    pub(crate) z_addr: u32,
-    pub(crate) tex_img: Image,
-    pub(crate) prim: PrimState,
-    pub(crate) tmem: Vec<u8>,
-    pub(crate) hidden: Vec<u8>,
-    pub(crate) rng: u32,
-    /// Derived from the combine mode and cycle type: whether the combiner
-    /// reads texel 0 / texel 1 (see `derive_flags`).
-    pub(crate) need_tex0: bool,
-    pub(crate) need_tex1: bool,
-    /// The combiner output depends only on per-primitive constants.
-    pub(crate) comb_const: bool,
+    /// Work estimate of the commands executed by the current `run` call
+    /// (folded into CLOCK).
+    work: u32,
+    /// State needed for the work model and the memory ranges.
+    front: Front,
+    /// Inline renderer (stale while a worker pool renders).
+    rend: Box<Renderer>,
+    #[cfg(mt)]
+    pool: Option<pool::Pool>,
 }
 
 impl Default for Rdp {
@@ -293,9 +292,7 @@ pub fn command_length(op: u32) -> usize {
 
 impl Rdp {
     pub fn new() -> Self {
-        let mut inp = [[0i32; 4]; NSLOTS];
-        inp[S_ONE as usize] = [256; 4];
-        let mut r = Self {
+        Self {
             start: 0,
             end: 0,
             current: 0,
@@ -312,39 +309,53 @@ impl Rdp {
             cmd_n: 0,
             cmd_len: 1,
             work: 0,
-            tiles: [Tile::default(); 8],
-            om: Modes::default(),
-            cc: Combine::default(),
-            inp,
-            fill_color: 0,
-            fog: [0; 4],
-            blend_color: [0; 4],
-            prim_lod_min: 0,
-            prim_z: 0,
-            prim_dz: 0,
-            key_width: [0; 3],
-            key_center: [0; 3],
-            key_scale: [0; 3],
-            k: [0; 6],
-            scissor: Scissor::default(),
-            color_img: Image::default(),
-            z_addr: 0,
-            tex_img: Image::default(),
-            prim: PrimState::default(),
-            tmem: vec![0; 4096],
-            hidden: Vec::new(),
-            rng: 0x2545_F491,
-            need_tex0: false,
-            need_tex1: false,
-            comb_const: false,
-        };
-        r.set_other_modes(0);
-        r.set_combine(0);
-        r
+            front: Front::new(),
+            rend: Box::new(Renderer::new()),
+            #[cfg(mt)]
+            pool: None,
+        }
     }
 
+    /// Back to the power-on state (renderer threads are stopped).
     pub fn reset(&mut self) {
         *self = Self::new();
+    }
+
+    /// Render on `n` worker threads (0 = inline, on the caller's thread).
+    /// Can be changed at any time; `ram` must be the RDRAM passed to
+    /// [`Rdp::run`]. Returns the number of threads in use (always 0 where
+    /// threads are unavailable).
+    pub fn set_threads(&mut self, ram: &mut Rdram, n: usize) -> usize {
+        #[cfg(mt)]
+        {
+            if self.threads() == n {
+                return n;
+            }
+            if let Some(p) = self.pool.take() {
+                *self.rend = p.shutdown(ram);
+            }
+            if n > 0 {
+                self.pool = Some(pool::Pool::new(ram, &self.rend, n as u32));
+            }
+            self.threads()
+        }
+        #[cfg(not(mt))]
+        {
+            let _ = (ram, n);
+            0
+        }
+    }
+
+    /// Number of renderer worker threads (0 = inline).
+    pub fn threads(&self) -> usize {
+        #[cfg(mt)]
+        {
+            self.pool.as_ref().map_or(0, |p| p.threads() as usize)
+        }
+        #[cfg(not(mt))]
+        {
+            0
+        }
     }
 
     /// Read DPC register `reg` (0..=7: START, END, CURRENT, STATUS, CLOCK,
@@ -426,7 +437,6 @@ impl Rdp {
         }
     }
 
-    /// True if there are unprocessed commands between CURRENT and END.
     /// Set the current time in RCP clock cycles (62.5 MHz; 2 per 3 CPU
     /// cycles). Call before register accesses and `run` so that DPC_CLOCK
     /// can count real time. Time must not go backwards.
@@ -458,29 +468,22 @@ impl Rdp {
         }
     }
 
+    /// True if there are unprocessed commands between CURRENT and END.
     pub fn pending(&self) -> bool {
         self.status & STATUS_FREEZE == 0 && self.current != self.end
     }
 
-    /// The two hidden bits of every 16-bit RDRAM word (one byte per 16-bit
-    /// word, values 0..=3), indexed by `byte_address >> 1`. Sized from the
-    /// RDRAM slice passed to [`Rdp::run`]; empty before the first `run`.
-    pub fn hidden_bits(&self) -> &[u8] {
-        &self.hidden
+    /// TMEM (4 KiB, byte addressed) for debugging; waits for queued work.
+    pub fn tmem(&mut self, ram: &mut Rdram) -> Vec<u8> {
+        ram.join();
+        #[cfg(mt)]
+        if let Some(p) = &self.pool {
+            return p.tmem();
+        }
+        self.rend.tmem.clone()
     }
 
-    /// Mutable access to the hidden bits (for an RDRAM owner that wants to
-    /// clear them, e.g. on CPU writes).
-    pub fn hidden_bits_mut(&mut self) -> &mut [u8] {
-        &mut self.hidden
-    }
-
-    /// Read-only view of TMEM (4 KiB, byte addressed) for debugging.
-    pub fn tmem(&self) -> &[u8] {
-        &self.tmem
-    }
-
-    fn fetch_word(&self, rdram: &[u8], sp_dmem: &[u8], addr: u32) -> u64 {
+    fn fetch_word(&self, ram: &mut Rdram, sp_dmem: &[u8], addr: u32) -> u64 {
         let mut b = [0u8; 8];
         if self.status & STATUS_XBUS_DMEM_DMA != 0 {
             for (i, x) in b.iter_mut().enumerate() {
@@ -488,20 +491,17 @@ impl Rdp {
             }
         } else {
             let a = (addr & 0x00FF_FFF8) as usize;
-            if let Some(s) = rdram.get(a..a + 8) {
-                b.copy_from_slice(s);
+            if a + 8 <= ram.len() {
+                b = ram.read::<8>(a);
             }
         }
         u64::from_be_bytes(b)
     }
 
-    /// Process pending commands. Commands are read from `rdram`, or from
+    /// Process pending commands. Commands are read from `ram`, or from
     /// `sp_dmem` (4 KiB) when STATUS.XBUS_DMEM_DMA is set. Rendering writes
-    /// into `rdram`. Returns true if a DP interrupt (SYNC_FULL) must be raised.
-    pub fn run(&mut self, rdram: &mut [u8], sp_dmem: &[u8]) -> bool {
-        if self.hidden.len() != rdram.len() / 2 {
-            self.hidden = vec![0; rdram.len() / 2];
-        }
+    /// into `ram`. Returns true if a DP interrupt (SYNC_FULL) must be raised.
+    pub fn run(&mut self, ram: &mut Rdram, sp_dmem: &[u8]) -> bool {
         if self.status & STATUS_FREEZE != 0 {
             return false;
         }
@@ -512,7 +512,7 @@ impl Rdp {
         }
         self.work = 0;
         while self.current < self.end {
-            let w = self.fetch_word(rdram, sp_dmem, self.current);
+            let w = self.fetch_word(ram, sp_dmem, self.current);
             self.current += 8;
             self.bufbusy = (self.bufbusy + 1) & 0xFF_FFFF;
             if self.cmd_n == 0 {
@@ -523,10 +523,14 @@ impl Rdp {
             if self.cmd_n >= self.cmd_len {
                 self.cmd_n = 0;
                 let cmd = self.cmd;
-                if self.execute(rdram, &cmd[..self.cmd_len]) {
+                if self.execute(ram, &cmd[..self.cmd_len]) {
                     irq = true;
                 }
             }
+        }
+        #[cfg(mt)]
+        if let Some(p) = &self.pool {
+            p.publish();
         }
         if self.current > self.end {
             self.current = self.end;
@@ -541,296 +545,35 @@ impl Rdp {
         irq
     }
 
-    fn execute(&mut self, rdram: &mut [u8], c: &[u64]) -> bool {
-        let w = c[0];
-        let op = ((w >> 56) & 0x3F) as u8;
-        self.work = self.work.wrapping_add(1);
+    /// Execute one command "at submission": counters, status and work model
+    /// here, rendering inline or queued for the workers.
+    fn execute(&mut self, ram: &mut Rdram, c: &[u64]) -> bool {
+        let op = ((c[0] >> 56) & 0x3F) as u8;
+        let st = self.front.step(c);
+        self.work = self.work.wrapping_add(st.work);
+        self.tmem_ctr = (self.tmem_ctr + st.tmem) & 0xFF_FFFF;
+        let mut irq = false;
         match op {
-            0x08..=0x0F => self.triangle(rdram, c, op),
-            0x24 | 0x25 => self.tex_rect(rdram, w, c[1], op == 0x25),
             0x26 => self.status &= !STATUS_TMEM_BUSY, // sync load
-            0x27 | 0x28 => {}                         // sync pipe / tile
             0x29 => {
                 // The pipeline (and its clock) stops once the work queued so
                 // far would have drained.
                 self.stop_clock();
                 self.status &= !(STATUS_PIPE_BUSY | STATUS_START_GCLK | STATUS_TMEM_BUSY);
-                return true;
+                irq = true;
             }
-            0x2A => {
-                self.key_width[1] = ((w >> 44) & 0xFFF) as i32;
-                self.key_width[2] = ((w >> 32) & 0xFFF) as i32;
-                self.key_center[1] = ((w >> 24) & 0xFF) as i32;
-                self.key_scale[1] = ((w >> 16) & 0xFF) as i32;
-                self.key_center[2] = ((w >> 8) & 0xFF) as i32;
-                self.key_scale[2] = (w & 0xFF) as i32;
-                self.update_key_slots();
-            }
-            0x2B => {
-                self.key_width[0] = ((w >> 16) & 0xFFF) as i32;
-                self.key_center[0] = ((w >> 8) & 0xFF) as i32;
-                self.key_scale[0] = (w & 0xFF) as i32;
-                self.update_key_slots();
-            }
-            0x2C => {
-                for i in 0..6 {
-                    self.k[i] = sext(w >> (45 - 9 * i as u32), 9);
-                }
-                self.inp[S_K4 as usize] = [self.k[4]; 4];
-                self.inp[S_K5 as usize] = [self.k[5]; 4];
-            }
-            0x2D => {
-                self.scissor = Scissor {
-                    xh: ((w >> 44) & 0xFFF) as i32,
-                    yh: ((w >> 32) & 0xFFF) as i32,
-                    field: (w >> 25) & 1 != 0,
-                    odd: (w >> 24) & 1 != 0,
-                    xl: ((w >> 12) & 0xFFF) as i32,
-                    yl: (w & 0xFFF) as i32,
-                };
-            }
-            0x2E => {
-                self.prim_z = ((w >> 16) & 0x7FFF) as u32;
-                self.prim_dz = (w & 0xFFFF) as u32;
-            }
-            0x2F => self.set_other_modes(w),
-            0x30 => {
-                self.status |= STATUS_TMEM_BUSY;
-                self.load_tlut(rdram, w);
-            }
-            0x32 => {
-                let t = &mut self.tiles[((w >> 24) & 7) as usize];
-                t.sl = ((w >> 44) & 0xFFF) as u16;
-                t.tl = ((w >> 32) & 0xFFF) as u16;
-                t.sh = ((w >> 12) & 0xFFF) as u16;
-                t.th = (w & 0xFFF) as u16;
-            }
-            0x33 => {
-                self.status |= STATUS_TMEM_BUSY;
-                self.load_block(rdram, w);
-            }
-            0x34 => {
-                self.status |= STATUS_TMEM_BUSY;
-                self.load_tile(rdram, w);
-            }
-            0x35 => {
-                let t = &mut self.tiles[((w >> 24) & 7) as usize];
-                t.fmt = ((w >> 53) & 7) as u8;
-                t.size = ((w >> 51) & 3) as u8;
-                t.line = ((w >> 41) & 0x1FF) as u16;
-                t.tmem = ((w >> 32) & 0x1FF) as u16;
-                t.palette = ((w >> 20) & 0xF) as u8;
-                t.ct = (w >> 19) & 1 != 0;
-                t.mt = (w >> 18) & 1 != 0;
-                t.mask_t = ((w >> 14) & 0xF) as u8;
-                t.shift_t = ((w >> 10) & 0xF) as u8;
-                t.cs = (w >> 9) & 1 != 0;
-                t.ms = (w >> 8) & 1 != 0;
-                t.mask_s = ((w >> 4) & 0xF) as u8;
-                t.shift_s = (w & 0xF) as u8;
-            }
-            0x36 => self.fill_rect(rdram, w),
-            0x37 => self.fill_color = w as u32,
-            0x38 => self.fog = unpack_rgba(w as u32),
-            0x39 => self.blend_color = unpack_rgba(w as u32),
-            0x3A => {
-                self.prim_lod_min = ((w >> 40) & 0x1F) as i32;
-                let f = ((w >> 32) & 0xFF) as i32;
-                self.inp[S_PLOD as usize] = [f; 4];
-                let c = unpack_rgba(w as u32);
-                self.inp[S_PRIM as usize] = c;
-                self.inp[S_PRIM_A as usize] = [c[3]; 4];
-            }
-            0x3B => {
-                let c = unpack_rgba(w as u32);
-                self.inp[S_ENV as usize] = c;
-                self.inp[S_ENV_A as usize] = [c[3]; 4];
-            }
-            0x3C => self.set_combine(w),
-            0x3D => self.tex_img = parse_image(w),
-            0x3E => self.z_addr = (w & 0x3FF_FFFF) as u32,
-            0x3F => self.color_img = parse_image(w),
-            _ => {} // no-op
+            0x30 | 0x33 | 0x34 => self.status |= STATUS_TMEM_BUSY,
+            _ => {}
         }
-        false
-    }
-
-    fn update_key_slots(&mut self) {
-        let c = self.key_center;
-        let s = self.key_scale;
-        self.inp[S_KCEN as usize] = [c[0], c[1], c[2], 0];
-        self.inp[S_KSCALE as usize] = [s[0], s[1], s[2], 0];
-    }
-
-    pub(crate) fn set_other_modes(&mut self, w: u64) {
-        let b = |n: u32| (w >> n) & 1 != 0;
-        let f = |n: u32| ((w >> n) & 3) as u8;
-        let m = Modes {
-            cycle_type: f(52),
-            persp: b(51),
-            detail: b(50),
-            sharpen: b(49),
-            lod_en: b(48),
-            en_tlut: b(47),
-            tlut_ia: b(46),
-            bilerp_sample: b(45),
-            mid_texel: b(44),
-            bi_lerp0: b(43),
-            bi_lerp1: b(42),
-            convert_one: b(41),
-            key_en: b(40),
-            rgb_dither: f(38),
-            alpha_dither: f(36),
-            m1a: [f(30), f(28)],
-            m1b: [f(26), f(24)],
-            m2a: [f(22), f(20)],
-            m2b: [f(18), f(16)],
-            force_blend: b(14),
-            alpha_cvg_sel: b(13),
-            cvg_x_alpha: b(12),
-            z_mode: f(10),
-            cvg_dest: f(8),
-            color_on_cvg: b(7),
-            image_read: b(6),
-            z_update: b(5),
-            z_compare: b(4),
-            aa: b(3),
-            z_prim: b(2),
-            dither_alpha: b(1),
-            alpha_compare: b(0),
-            needs_mem_color: false,
-        };
-        let mut m = m;
-        let cycles = if m.cycle_type == 1 { 2 } else { 1 };
-        m.needs_mem_color = (0..cycles).any(|c| m.m1a[c] == 1 || m.m2a[c] == 1);
-        self.om = m;
-        self.derive_flags();
-    }
-
-    /// Recompute flags derived from the combine and other modes.
-    fn derive_flags(&mut self) {
-        let cc = &self.cc;
-        let reads = |c: usize, x: u8, xa: u8| {
-            [cc.rgb_a[c], cc.rgb_b[c], cc.rgb_c[c], cc.rgb_d[c], cc.a_a[c], cc.a_b[c], cc.a_c[c], cc.a_d[c]]
-                .iter()
-                .any(|&s| s == x || s == xa)
-        };
-        if self.om.cycle_type == 1 {
-            // Cycle 0: TEXEL0 = texel 0, TEXEL1 = texel 1; cycle 1 swaps them.
-            let t1 = reads(0, S_TEX1, S_TEX1_A) || reads(1, S_TEX0, S_TEX0_A);
-            let t0 = reads(0, S_TEX0, S_TEX0_A) || reads(1, S_TEX1, S_TEX1_A) || (t1 && self.om.convert_one);
-            self.need_tex0 = t0;
-            self.need_tex1 = t1;
-        } else {
-            // One cycle: only the second cycle's combiner runs, both texel
-            // inputs read texel 0.
-            self.need_tex0 = reads(1, S_TEX0, S_TEX0_A) || reads(1, S_TEX1, S_TEX1_A);
-            self.need_tex1 = false;
+        #[cfg(mt)]
+        if let Some(p) = &mut self.pool {
+            p.submit(ram, c, &st.access);
+            return irq;
         }
-        // Constant inputs: set only by commands, never per pixel.
-        let konst = |s: u8| {
-            matches!(s, S_PRIM | S_ENV | S_ONE | S_ZERO | S_KCEN | S_KSCALE | S_K4 | S_K5 | S_PRIM_A | S_ENV_A | S_PLOD)
-        };
-        let cyc_const = |c: usize, comb_ok: bool| {
-            [cc.rgb_a[c], cc.rgb_b[c], cc.rgb_c[c], cc.rgb_d[c], cc.a_a[c], cc.a_b[c], cc.a_c[c], cc.a_d[c]]
-                .iter()
-                .all(|&s| konst(s) || (comb_ok && (s == S_COMB || s == S_COMB_A)))
-        };
-        self.comb_const = if self.om.cycle_type == 1 {
-            // Cycle 1 may read cycle 0's (then constant) output.
-            cyc_const(0, false) && cyc_const(1, true)
-        } else {
-            cyc_const(1, false)
-        };
-    }
-
-    pub(crate) fn set_combine(&mut self, w: u64) {
-        let g = |sh: u32, bits: u32| ((w >> sh) & ((1 << bits) - 1)) as usize;
-        let mut c = Combine {
-            rgb_a: [RGB_SUB_A[g(52, 4)], RGB_SUB_A[g(37, 4)]],
-            rgb_c: [RGB_MUL[g(47, 5)], RGB_MUL[g(32, 5)]],
-            a_a: [ALPHA_ABD[g(44, 3)], ALPHA_ABD[g(21, 3)]],
-            a_c: [ALPHA_MUL[g(41, 3)], ALPHA_MUL[g(18, 3)]],
-            rgb_b: [RGB_SUB_B[g(28, 4)], RGB_SUB_B[g(24, 4)]],
-            rgb_d: [RGB_ADD[g(15, 3)], RGB_ADD[g(6, 3)]],
-            a_b: [ALPHA_ABD[g(12, 3)], ALPHA_ABD[g(3, 3)]],
-            a_d: [ALPHA_ABD[g(9, 3)], ALPHA_ABD[g(0, 3)]],
-            uses_tex: false,
-            uses_noise: false,
-            uses_lod: false,
-        };
-        let all = [
-            c.rgb_a[0], c.rgb_a[1], c.rgb_b[0], c.rgb_b[1], c.rgb_c[0], c.rgb_c[1], c.rgb_d[0],
-            c.rgb_d[1], c.a_a[0], c.a_a[1], c.a_b[0], c.a_b[1], c.a_c[0], c.a_c[1], c.a_d[0],
-            c.a_d[1],
-        ];
-        c.uses_tex = all
-            .iter()
-            .any(|&s| matches!(s, S_TEX0 | S_TEX1 | S_TEX0_A | S_TEX1_A | S_LOD));
-        c.uses_noise = all.contains(&S_NOISE);
-        c.uses_lod = all.contains(&S_LOD);
-        self.cc = c;
-        self.derive_flags();
-    }
-
-    #[inline]
-    pub(crate) fn rand(&mut self) -> u32 {
-        let mut x = self.rng;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.rng = x;
-        x
-    }
-}
-
-fn unpack_rgba(c: u32) -> [i32; 4] {
-    [(c >> 24) as i32, ((c >> 16) & 0xFF) as i32, ((c >> 8) & 0xFF) as i32, (c & 0xFF) as i32]
-}
-
-fn parse_image(w: u64) -> Image {
-    Image {
-        fmt: ((w >> 53) & 7) as u8,
-        size: ((w >> 51) & 3) as u8,
-        width: ((w >> 32) & 0x3FF) as u32 + 1,
-        addr: (w & 0x3FF_FFFF) as u32,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// RDRAM helpers (all accesses are bounds checked; out-of-range reads give 0
-// and out-of-range writes are dropped).
-
-#[inline]
-pub(crate) fn rd8(m: &[u8], a: u32) -> u8 {
-    *m.get((a & 0x00FF_FFFF) as usize).unwrap_or(&0)
-}
-#[inline]
-pub(crate) fn rd16(m: &[u8], a: u32) -> u16 {
-    let a = (a & 0x00FF_FFFE) as usize;
-    match m.get(a..a + 2) {
-        Some(s) => u16::from_be_bytes([s[0], s[1]]),
-        None => 0,
-    }
-}
-#[inline]
-pub(crate) fn rd32(m: &[u8], a: u32) -> u32 {
-    let a = (a & 0x00FF_FFFC) as usize;
-    match m.get(a..a + 4) {
-        Some(s) => u32::from_be_bytes([s[0], s[1], s[2], s[3]]),
-        None => 0,
-    }
-}
-#[inline]
-pub(crate) fn wr8(m: &mut [u8], a: u32, v: u8) {
-    if let Some(x) = m.get_mut((a & 0x00FF_FFFF) as usize) {
-        *x = v;
-    }
-}
-#[inline]
-pub(crate) fn wr32(m: &mut [u8], a: u32, v: u32) {
-    let a = (a & 0x00FF_FFFC) as usize;
-    if let Some(s) = m.get_mut(a..a + 4) {
-        s.copy_from_slice(&v.to_be_bytes());
+        // SAFETY: without a pool no other thread accesses RDRAM, and the
+        // view does not outlive this call.
+        let m = unsafe { Mem::new(ram.buf()) };
+        self.rend.execute(&m, c, false);
+        irq
     }
 }

@@ -1,7 +1,15 @@
 // Emulation worker: owns the wasm instance and paces the frame loop to 60 Hz.
 // Messages in:  load {rom}, reset, pause, resume, fast {on}, input {port, buttons, stickX, stickY}
-// Messages out: ready, fatal, error {message}, loaded, frame {width, height, buffer},
+// Messages out: ready {threads}, fatal, error {message}, loaded, frame {width, height, buffer},
 //               audio {rate, buffer}, debug {text}, stats {fps, speed, width, height}
+//
+// When the page is cross-origin isolated (SharedArrayBuffer available), the
+// threaded build pkg/n64_wasm_mt.wasm runs with RDP renderer workers
+// (rdp-worker.js) on shared memory; otherwise, or if anything about that
+// fails, the single-threaded pkg/n64_wasm.wasm. Both give identical output.
+// Views of shared memory cannot be decoded or transferred: copy them first.
+
+import { threadedImports } from './wasm-env.js';
 
 const FRAME_MS = 1000 / 60;
 const CPU_HZ = 93.75e6;     // VR4300 PClock
@@ -10,6 +18,9 @@ const STATS_MS = 500;
 
 /** @type {WebAssembly.Exports | null} */
 let ex = null;
+/** @type {WebAssembly.Memory | null} */
+let memory = null;
+let rdpThreads = 0;
 let romCopy = null;          // Uint8Array, kept so reset can reload it
 let loaded = false;
 let paused = false;
@@ -29,37 +40,102 @@ const debugDecoder = new TextDecoder('utf-8', { fatal: false });
 
 const post = (msg, transfer) => self.postMessage(msg, transfer ?? []);
 
-async function loadWasm(url) {
-  if (WebAssembly.instantiateStreaming) {
+async function compileWasm(url) {
+  if (WebAssembly.compileStreaming) {
     try {
-      const { instance } = await WebAssembly.instantiateStreaming(fetch(url), {});
-      return instance;
+      return await WebAssembly.compileStreaming(fetch(url));
     } catch (err) {
       // Typically a wrong Content-Type; fall back to the buffer path below.
-      console.warn('instantiateStreaming failed, falling back:', err);
+      console.warn('compileStreaming failed, falling back:', err);
     }
   }
   const resp = await fetch(url);
   if (!resp.ok) throw new Error(`HTTP ${resp.status} für ${url}`);
-  const { instance } = await WebAssembly.instantiate(await resp.arrayBuffer(), {});
-  return instance;
+  return WebAssembly.compile(await resp.arrayBuffer());
 }
 
-const ready = loadWasm(new URL('pkg/n64_wasm.wasm', import.meta.url)).then(
-  (instance) => {
-    ex = instance.exports;
-    post({ type: 'ready' });
-  },
+async function loadSingle() {
+  const module = await compileWasm(new URL('pkg/n64_wasm.wasm', import.meta.url));
+  const instance = await WebAssembly.instantiate(module, {});
+  ex = instance.exports;
+  memory = ex.memory;
+  rdpThreads = 0;
+}
+
+const WORKER_STACK = 1 << 20;
+const WORKER_TIMEOUT_MS = 10_000;
+
+/** Renderer threads: about half the cores, at most 4 (measured best), at least 1. */
+function threadCount() {
+  const cores = navigator.hardwareConcurrency || 2;
+  return Math.max(1, Math.min(4, Math.floor(cores / 2)));
+}
+
+async function loadThreaded() {
+  const module = await compileWasm(new URL('pkg/n64_wasm_mt.wasm', import.meta.url));
+  const mem = new WebAssembly.Memory({ initial: 64, maximum: 16384, shared: true });
+  const instance = await WebAssembly.instantiate(module, threadedImports(mem));
+  const x = instance.exports;
+  const k = threadCount();
+  const workers = [];
+  try {
+    const started = [];
+    for (let i = 0; i < k; i++) {
+      const base = x.n64_alloc(WORKER_STACK);
+      if (!base) throw new Error('kein Speicher für Worker-Stack');
+      const w = new Worker(new URL('rdp-worker.js', import.meta.url), { type: 'module' });
+      workers.push(w);
+      started.push(new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error('RDP-Worker antwortet nicht')), WORKER_TIMEOUT_MS);
+        w.onmessage = ({ data }) => {
+          clearTimeout(t);
+          if (data && data.ok) resolve(); else reject(new Error(data && data.message || 'RDP-Worker-Fehler'));
+        };
+        w.onerror = (e) => { clearTimeout(t); reject(new Error(e.message || 'RDP-Worker-Fehler')); };
+      }));
+      w.postMessage({ module, memory: mem, index: i, stackTop: (base + WORKER_STACK) & ~15 });
+    }
+    await Promise.all(started);
+    const n = x.n64_set_rdp_threads(k);
+    if (n !== k) throw new Error(`${n} statt ${k} RDP-Threads`);
+  } catch (err) {
+    for (const w of workers) w.terminate();
+    throw err;
+  }
+  ex = x;
+  memory = mem;
+  rdpThreads = k;
+}
+
+async function loadWasm() {
+  if (self.crossOriginIsolated && typeof SharedArrayBuffer === 'function') {
+    try {
+      await loadThreaded();
+      return;
+    } catch (err) {
+      console.warn('Threaded build unavailable, using the single-threaded one:', err);
+    }
+  }
+  await loadSingle();
+}
+
+const ready = loadWasm().then(
+  () => post({ type: 'ready', threads: rdpThreads }),
   (err) => post({ type: 'fatal', message: `WebAssembly konnte nicht geladen werden: ${err.message}` }),
 );
 
+/** Copy of wasm memory bytes (never a view: memory may be shared). */
+function copyOut(ptr, len) {
+  return new Uint8Array(memory.buffer, ptr, len).slice();
+}
+
 function utf8(ptr, len) {
-  return new TextDecoder().decode(new Uint8Array(ex.memory.buffer, ptr, len));
+  return new TextDecoder().decode(copyOut(ptr, len));
 }
 
 function loadRom(bytes) {
   const p = ex.n64_alloc(bytes.length);
-  new Uint8Array(ex.memory.buffer, p, bytes.length).set(bytes);
+  new Uint8Array(memory.buffer, p, bytes.length).set(bytes);
   const rc = ex.n64_load_rom(p, bytes.length);
   ex.n64_free(p, bytes.length);
   if (rc !== 0) {
@@ -115,20 +191,20 @@ function runOneFrame() {
   if (ptr && len) {
     width = w;
     height = h;
-    // slice() copies out of wasm memory so the buffer can be transferred.
-    const copy = new Uint8Array(ex.memory.buffer, ptr, len).slice().buffer;
+    // Copied out of wasm memory so the buffer can be transferred.
+    const copy = copyOut(ptr, len).buffer;
     post({ type: 'frame', width: w, height: h, buffer: copy }, [copy]);
   }
 
   const nAudio = ex.n64_audio_fetch();
   if (nAudio > 0) {
-    const samples = new Int16Array(ex.memory.buffer, ex.n64_audio_ptr(), nAudio).slice().buffer;
+    const samples = new Int16Array(memory.buffer, ex.n64_audio_ptr(), nAudio).slice().buffer;
     post({ type: 'audio', rate: ex.n64_audio_rate(), buffer: samples }, [samples]);
   }
 
   const nDebug = ex.n64_debug_fetch();
   if (nDebug > 0) {
-    const text = debugDecoder.decode(new Uint8Array(ex.memory.buffer, ex.n64_debug_ptr(), nDebug));
+    const text = debugDecoder.decode(copyOut(ex.n64_debug_ptr(), nDebug));
     post({ type: 'debug', text });
   }
 }

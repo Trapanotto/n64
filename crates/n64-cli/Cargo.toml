@@ -5,3 +5,6 @@ edition.workspace = true
 
 [dependencies]
 n64-core = { path = "../n64-core" }
+
+[features]
+rdp-audit = ["n64-core/rdp-audit"]

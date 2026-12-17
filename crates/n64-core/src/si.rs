@@ -227,10 +227,10 @@ impl System {
                     if (a >> 2) & 7 == 1 {
                         // PIF RAM -> RDRAM
                         self.si.pif_read();
-                        self.rdram[addr..addr + 64].copy_from_slice(&self.si.pif_ram);
+                        self.rdram.slice_mut(addr, 64).copy_from_slice(&self.si.pif_ram);
                     } else {
                         // RDRAM -> PIF RAM, then the PIF acts on it.
-                        self.si.pif_ram.copy_from_slice(&self.rdram[addr..addr + 64]);
+                        self.si.pif_ram.copy_from_slice(self.rdram.slice(addr, 64));
                         self.si.pif_control(true);
                     }
                 }

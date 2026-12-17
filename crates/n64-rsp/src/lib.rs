@@ -52,8 +52,13 @@ pub const DMA_ROW_OVERHEAD: u32 = 4;
 
 /// What the RSP needs from the rest of the system.
 pub trait RspHost {
-    /// Whole RDRAM (big-endian bytes) for SP DMA.
-    fn rdram(&mut self) -> &mut [u8];
+    /// RDRAM size in bytes.
+    fn rdram_len(&self) -> usize;
+    /// RDRAM bytes [addr, addr + len) (big-endian) read by an SP DMA.
+    /// The range is within `rdram_len()`.
+    fn rdram_read(&mut self, addr: usize, len: usize) -> &[u8];
+    /// RDRAM bytes [addr, addr + len) written by an SP DMA.
+    fn rdram_write(&mut self, addr: usize, len: usize) -> &mut [u8];
     /// RDP command registers as seen through COP0 registers 8..=15
     /// (`reg` is 0..=7: START, END, CURRENT, STATUS, CLOCK, BUFBUSY, PIPEBUSY, TMEM).
     fn dpc_read(&mut self, reg: usize) -> u32;
@@ -568,23 +573,43 @@ impl Rsp {
         let bank = (d.mem_addr & 0x1000) as usize;
         let mut ma = d.mem_addr & 0xFF8;
         let mut da = d.dram_addr & 0xFF_FFF8;
-        let rdram = host.rdram();
-        let rlen = rdram.len();
+        let rlen = host.rdram_len();
         let mem = &mut self.mem;
-        for _ in 0..bytes / 8 {
-            let m = bank + ma as usize;
-            let r = da as usize;
+        let n = bytes as usize;
+        if da as usize + n <= rlen {
+            // Common case: one contiguous RDRAM range.
+            let r0 = da as usize;
             if d.write {
-                if r + 8 <= rlen {
-                    rdram[r..r + 8].copy_from_slice(&mem[m..m + 8]);
+                let dst = host.rdram_write(r0, n);
+                for k in 0..n / 8 {
+                    let m = bank + ((ma as usize + 8 * k) & 0xFFF);
+                    dst[8 * k..8 * k + 8].copy_from_slice(&mem[m..m + 8]);
                 }
-            } else if r + 8 <= rlen {
-                mem[m..m + 8].copy_from_slice(&rdram[r..r + 8]);
             } else {
-                mem[m..m + 8].fill(0);
+                let src = host.rdram_read(r0, n);
+                for k in 0..n / 8 {
+                    let m = bank + ((ma as usize + 8 * k) & 0xFFF);
+                    mem[m..m + 8].copy_from_slice(&src[8 * k..8 * k + 8]);
+                }
             }
-            ma = (ma + 8) & 0xFFF;
-            da = (da + 8) & 0xFF_FFFF;
+            ma = (ma + bytes) & 0xFFF;
+            da = (da + bytes) & 0xFF_FFFF;
+        } else {
+            for _ in 0..bytes / 8 {
+                let m = bank + ma as usize;
+                let r = da as usize;
+                if d.write {
+                    if r + 8 <= rlen {
+                        host.rdram_write(r, 8).copy_from_slice(&mem[m..m + 8]);
+                    }
+                } else if r + 8 <= rlen {
+                    mem[m..m + 8].copy_from_slice(host.rdram_read(r, 8));
+                } else {
+                    mem[m..m + 8].fill(0);
+                }
+                ma = (ma + 8) & 0xFFF;
+                da = (da + 8) & 0xFF_FFFF;
+            }
         }
         let ma0 = d.mem_addr & 0xFF8;
         let to_imem = bank != 0 && !d.write;

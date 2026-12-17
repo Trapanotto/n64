@@ -127,7 +127,8 @@ impl System {
         }
         let start = (addr as usize) & 0x7F_FFFF;
         let end = (start + len as usize).min(self.rdram.len());
-        for c in self.rdram[start.min(end)..end].chunks_exact(2) {
+        let s0 = start.min(end);
+        for c in self.rdram.slice(s0, end - s0).chunks_exact(2) {
             ai.out.push(i16::from_be_bytes([c[0], c[1]]));
         }
     }

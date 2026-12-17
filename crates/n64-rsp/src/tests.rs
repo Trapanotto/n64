@@ -17,8 +17,14 @@ impl Host {
 }
 
 impl RspHost for Host {
-    fn rdram(&mut self) -> &mut [u8] {
-        &mut self.rdram
+    fn rdram_len(&self) -> usize {
+        self.rdram.len()
+    }
+    fn rdram_read(&mut self, addr: usize, len: usize) -> &[u8] {
+        &self.rdram[addr..addr + len]
+    }
+    fn rdram_write(&mut self, addr: usize, len: usize) -> &mut [u8] {
+        &mut self.rdram[addr..addr + len]
     }
     fn dpc_read(&mut self, reg: usize) -> u32 {
         self.dpc[reg]

@@ -49,4 +49,5 @@ name = "n64-wasm"
 version = "0.1.0"
 dependencies = [
  "n64-core",
+ "n64-rdp",
 ]

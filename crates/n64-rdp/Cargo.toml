@@ -5,3 +5,11 @@ edition.workspace = true
 
 [dependencies]
 n64-common = { path = "../n64-common" }
+
+[features]
+# Check every RDRAM access of the renderer against the ranges the front end
+# reports for the command (debugging aid for the threaded renderer).
+audit = []
+# Renderer worker threads on WebAssembly (needs a shared-memory build with
+# the atomics target feature; always available natively).
+threads = []

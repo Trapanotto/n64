@@ -22,10 +22,16 @@ struct Args {
     fast: bool,
     /// Scripted controller-1 input: (first frame, buttons, frames held).
     presses: Vec<(u64, u16, u64)>,
+    /// Write "frame cycles hash" for every frame to this file.
+    frame_hashes: Option<String>,
+    /// Frame numbers at which to print the speed since the previous mark.
+    marks: Vec<u64>,
+    /// RDP renderer worker threads (0 = inline).
+    rdp_threads: usize,
 }
 
 fn usage() -> &'static str {
-    "usage: n64-cli <rom> [--frames N] [--screenshot out.png] [--screenshot-every K] [--until-text STR] [--quiet] [--fast] [--press FRAME:BUTTONS[:HOLD]]..."
+    "usage: n64-cli <rom> [--frames N] [--screenshot out.png] [--screenshot-every K] [--until-text STR] [--quiet] [--fast] [--press FRAME:BUTTONS[:HOLD]]... [--frame-hashes FILE] [--marks F1,F2,...] [--rdp-threads N]"
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -39,6 +45,9 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         quiet: false,
         fast: false,
         presses: Vec::new(),
+        frame_hashes: None,
+        marks: Vec::new(),
+        rdp_threads: 0,
     };
     let mut i = 0;
     while i < argv.len() {
@@ -67,6 +76,17 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--press" => {
                 let v = value("--press")?;
                 args.presses.push(parse_press(&v)?);
+            }
+            "--rdp-threads" => {
+                let v = value("--rdp-threads")?;
+                args.rdp_threads = v.parse().map_err(|_| format!("invalid --rdp-threads value: {v}"))?;
+            }
+            "--frame-hashes" => args.frame_hashes = Some(value("--frame-hashes")?),
+            "--marks" => {
+                let v = value("--marks")?;
+                for m in v.split(',') {
+                    args.marks.push(m.parse().map_err(|_| format!("invalid --marks value: {v}"))?);
+                }
             }
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with("--") => return Err(format!("unknown option: {s}")),
@@ -113,12 +133,15 @@ fn main() -> ExitCode {
     if args.fast {
         n64.set_accuracy(Accuracy::Fast);
     }
+    n64.set_rdp_threads(args.rdp_threads);
 
     let start = Instant::now();
     let mut accumulated: Vec<u8> = Vec::new();
     let mut frames_run: u64 = 0;
     let mut stdout = io::stdout();
 
+    let mut hashes = String::new();
+    let (mut mark_t, mut mark_c) = (start, 0u64);
     let mut pad: u16 = 0;
     for _ in 0..args.frames {
         let want = args.presses.iter().filter(|p| (p.0..p.0 + p.2).contains(&frames_run)).fold(0, |b, p| b | p.1);
@@ -128,6 +151,17 @@ fn main() -> ExitCode {
         }
         n64.run_frame();
         frames_run += 1;
+        if args.frame_hashes.is_some() {
+            let h = fnv1a(n64.frame_rgba()) ^ ((n64.frame_width() as u64) << 48 | (n64.frame_height() as u64) << 32);
+            hashes.push_str(&format!("{frames_run} {} {h:016x}\n", n64.total_cycles()));
+        }
+        if args.marks.contains(&frames_run) {
+            let now = Instant::now();
+            let c = n64.total_cycles();
+            let dt = now.duration_since(mark_t).as_secs_f64();
+            eprintln!("n64-cli: mark {frames_run}: {:.3}s {:.2}%", dt, (c - mark_c) as f64 / dt / PCLOCK_HZ * 100.0);
+            (mark_t, mark_c) = (now, c);
+        }
 
         let out = n64.take_debug_output();
         if !out.is_empty() {
@@ -151,6 +185,13 @@ fn main() -> ExitCode {
             if contains_bytes(&accumulated, needle.as_bytes()) {
                 break;
             }
+        }
+    }
+
+    if let Some(path) = &args.frame_hashes {
+        if let Err(e) = fs::write(path, &hashes) {
+            eprintln!("n64-cli: cannot write {path}: {e}");
+            return ExitCode::from(2);
         }
     }
 
@@ -191,6 +232,15 @@ fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+/// 64-bit FNV-1a.
+fn fnv1a(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for &b in data {
+        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
 }
 
 fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {

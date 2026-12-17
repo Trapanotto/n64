@@ -2,6 +2,7 @@
 /tests/roms/
 /web/pkg/*
 !/web/pkg/n64_wasm.wasm
+!/web/pkg/n64_wasm_mt.wasm
 *.z64
 *.n64
 *.v64

@@ -8,3 +8,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 n64-core = { path = "../n64-core" }
+n64-rdp = { path = "../n64-rdp" }
+
+[features]
+# Threaded build (shared memory, RDP renderer workers): see build-web.sh.
+threads = ["n64-rdp/threads"]

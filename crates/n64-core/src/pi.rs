@@ -206,10 +206,10 @@ impl System {
         if to_rdram {
             self.pi_dma_to_rdram(len);
         } else if (0x0800_0000..0x1000_0000).contains(&cart) {
-            for i in 0..len {
-                if let Some(&b) = self.rdram.get(dram + i) {
-                    self.sram[((cart as usize) + i) & 0x7FFF] = b;
-                }
+            let n = len.min(self.rdram.len().saturating_sub(dram));
+            let src = self.rdram.slice(dram.min(self.rdram.len()), n);
+            for (i, &b) in src.iter().enumerate() {
+                self.sram[((cart as usize) + i) & 0x7FFF] = b;
             }
         } // TODO: FlashRAM writes
         if !to_rdram {
@@ -255,12 +255,12 @@ impl System {
             let n = (cur_len - misalign).max(0);
             // Short first blocks are written byte by byte, others in 16-bit units.
             let n = if first && cur_len < 127 - misalign { n } else { (n + 1) & !1 };
-            for k in 0..n as usize {
-                if let Some(d) = self.rdram.get_mut(dram as usize) {
-                    *d = buf[k];
-                }
-                dram += 1;
+            let (d0, n) = (dram as usize, n as usize);
+            let m = n.min(self.rdram.len().saturating_sub(d0));
+            if m > 0 {
+                self.rdram.slice_mut(d0, m).copy_from_slice(&buf[..m]);
             }
+            dram += n as u32;
             dram = (dram + 7) & !7;
             self.pi.wr_len = if cur_len <= 8 { (127 - misalign) as u32 } else { 127 };
             max_block = if dist_end_of_row < 8 { 128 - misalign } else { 128 };

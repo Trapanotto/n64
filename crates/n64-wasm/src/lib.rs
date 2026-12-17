@@ -1,8 +1,12 @@
 //! Raw C-ABI WebAssembly exports for the N64 core (no wasm-bindgen).
 //!
 //! The browser side (`web/emu-worker.js`) owns one machine at a time. All
-//! state lives in a single global `Global` value; wasm is single-threaded so
-//! the accessor below is only ever used from the one JS thread.
+//! state lives in a single global `Global` value, only ever used from the
+//! one JS thread that runs the machine.
+//!
+//! Threaded build (`n64_wasm_mt.wasm`, shared memory): RDP renderer worker
+//! instances share this module's memory and only ever call
+//! `n64_rdp_worker`, which never touches `GLOBAL` and never allocates.
 
 use std::alloc::{alloc, dealloc, Layout};
 use std::ptr::addr_of_mut;
@@ -16,6 +20,8 @@ struct Global {
     debug: Vec<u8>,
     /// Fast (instruction-stepped) CPU mode, applied to every loaded machine.
     fast: bool,
+    /// RDP renderer threads, applied to every loaded machine.
+    rdp_threads: usize,
 }
 
 static mut GLOBAL: Global = Global {
@@ -24,12 +30,14 @@ static mut GLOBAL: Global = Global {
     audio: Vec::new(),
     debug: Vec::new(),
     fast: false,
+    rdp_threads: 0,
 };
 
 #[allow(clippy::mut_from_ref)]
 fn global() -> &'static mut Global {
-    // SAFETY: wasm32-unknown-unknown is single-threaded and no export holds a
-    // reference into GLOBAL across another export call.
+    // SAFETY: only the thread running the machine calls the exports that
+    // use GLOBAL (RDP workers only call `n64_rdp_worker`), and no export
+    // holds a reference into GLOBAL across another export call.
     unsafe { &mut *addr_of_mut!(GLOBAL) }
 }
 
@@ -71,9 +79,12 @@ pub extern "C" fn n64_load_rom(ptr: *const u8, len: usize) -> i32 {
     }
     // SAFETY: caller passes a valid buffer of `len` bytes (from n64_alloc).
     let rom = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+    // Stop the old machine (and its renderer threads) first.
+    g.machine = None;
     match N64::new(rom) {
         Ok(mut n64) => {
             n64.set_accuracy(accuracy(g.fast));
+            n64.set_rdp_threads(g.rdp_threads);
             g.machine = Some(n64);
             g.error.clear();
             g.audio.clear();
@@ -110,6 +121,34 @@ pub extern "C" fn n64_set_fast(on: i32) {
     if let Some(m) = g.machine.as_mut() {
         m.set_accuracy(accuracy(g.fast));
     }
+}
+
+/// Render the RDP on `n` worker threads (0 = inline). Only the threaded
+/// build supports n > 0, and the JS side must have started `n` workers
+/// calling `n64_rdp_worker`. Applies to the current machine and to machines
+/// loaded later. Returns the number of threads now in use.
+#[no_mangle]
+pub extern "C" fn n64_set_rdp_threads(n: u32) -> u32 {
+    let g = global();
+    g.rdp_threads = n as usize;
+    match g.machine.as_mut() {
+        Some(m) => m.set_rdp_threads(n as usize) as u32,
+        None => {
+            if cfg!(feature = "threads") {
+                n
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// Body of RDP renderer worker `i` (threaded build only; never returns).
+/// The calling instance must use its own stack (`__stack_pointer`).
+#[cfg(all(feature = "threads", target_arch = "wasm32"))]
+#[no_mangle]
+pub extern "C" fn n64_rdp_worker(i: u32) {
+    n64_rdp::worker_main(i)
 }
 
 #[no_mangle]

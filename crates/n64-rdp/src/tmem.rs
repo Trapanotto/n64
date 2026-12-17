@@ -7,7 +7,9 @@
 //! TLUT entries live in the high half, each entry replicated four times
 //! (one per bank), so entry `i` is read at byte 0x800 + i * 8.
 
-use crate::{rd16, rd32, rd8, Rdp, Tile};
+use crate::mem::Mem;
+use crate::render::Renderer;
+use crate::Tile;
 
 // Texel decode kinds (tile size / format / TLUT combinations).
 const K4_TLUT: u8 = 0;
@@ -95,7 +97,7 @@ pub(crate) fn tile_coord(
     (i, i1, f)
 }
 
-impl Rdp {
+impl Renderer {
     #[inline(always)]
     pub(crate) fn tm16(&self, a: u32) -> u32 {
         let a = (a & 0xFFE) as usize;
@@ -124,7 +126,7 @@ impl Rdp {
         ((w >> 24) & 7) as usize
     }
 
-    pub(crate) fn load_tile(&mut self, rdram: &[u8], w: u64) {
+    pub(crate) fn load_tile(&mut self, m: &Mem, w: u64) {
         let ti = Self::tile_index(w);
         let sl = ((w >> 44) & 0xFFF) as u16;
         let tl = ((w >> 32) & 0xFFF) as u16;
@@ -147,8 +149,6 @@ impl Rdp {
         let line = tile.line as u32 * 8;
         let width = img.width;
         let n = s1 - s0 + 1;
-        self.tmem_ctr = (self.tmem_ctr + n * (t1 - t0 + 1)) & 0xFF_FFFF;
-        self.work = self.work.wrapping_add(n * (t1 - t0 + 1) / 4);
         for t in t0..=t1 {
             let row = t - t0;
             let swap = if row & 1 != 0 { 4 } else { 0 };
@@ -161,20 +161,20 @@ impl Rdp {
                     let src = img.addr.wrapping_add(srow.wrapping_add(s0) / 2);
                     for i in 0..bytes {
                         let a = ((drow + i) ^ swap) & 0xFFF;
-                        self.tmem[a as usize] = rd8(rdram, src.wrapping_add(i));
+                        self.tmem[a as usize] = m.rd8(src.wrapping_add(i));
                     }
                 }
                 1 => {
                     let src = img.addr.wrapping_add(srow.wrapping_add(s0));
                     for i in 0..n {
                         let a = ((drow + i) ^ swap) & 0xFFF;
-                        self.tmem[a as usize] = rd8(rdram, src.wrapping_add(i));
+                        self.tmem[a as usize] = m.rd8(src.wrapping_add(i));
                     }
                 }
                 2 => {
                     let src = img.addr.wrapping_add(srow.wrapping_add(s0).wrapping_mul(2));
                     for i in 0..n {
-                        let v = rd16(rdram, src.wrapping_add(i * 2));
+                        let v = m.rd16(src.wrapping_add(i * 2));
                         let a = (((drow + i * 2) ^ swap) & 0xFFE) as usize;
                         self.tmem[a] = (v >> 8) as u8;
                         self.tmem[a + 1] = v as u8;
@@ -183,7 +183,7 @@ impl Rdp {
                 _ => {
                     let src = img.addr.wrapping_add(srow.wrapping_add(s0).wrapping_mul(4));
                     for i in 0..n {
-                        let v = rd32(rdram, src.wrapping_add(i * 4));
+                        let v = m.rd32(src.wrapping_add(i * 4));
                         let a = (((drow + i * 2) ^ swap) & 0x7FE) as usize;
                         self.tmem[a] = (v >> 24) as u8;
                         self.tmem[a + 1] = (v >> 16) as u8;
@@ -195,7 +195,7 @@ impl Rdp {
         }
     }
 
-    pub(crate) fn load_block(&mut self, rdram: &[u8], w: u64) {
+    pub(crate) fn load_block(&mut self, m: &Mem, w: u64) {
         let ti = Self::tile_index(w);
         let sl = ((w >> 44) & 0xFFF) as u32;
         let tl = ((w >> 32) & 0xFFF) as u32;
@@ -215,14 +215,12 @@ impl Rdp {
         let img = self.tex_img;
         let tb = self.tiles[ti].tmem as u32 * 8;
         let first = tl.wrapping_mul(img.width).wrapping_add(sl);
-        self.tmem_ctr = (self.tmem_ctr + n) & 0xFF_FFFF;
-        self.work = self.work.wrapping_add(n / 4);
         if img.size == 3 {
             let src = img.addr.wrapping_add(first.wrapping_mul(4));
             for j in 0..n.min(1024) {
                 let t = (j / 2).wrapping_mul(dxt);
                 let swap = if t & 0x800 != 0 { 4 } else { 0 };
-                let v = rd32(rdram, src.wrapping_add(j * 4));
+                let v = m.rd32(src.wrapping_add(j * 4));
                 let a = (((tb + j * 2) ^ swap) & 0x7FE) as usize;
                 self.tmem[a] = (v >> 24) as u8;
                 self.tmem[a + 1] = (v >> 16) as u8;
@@ -239,13 +237,13 @@ impl Rdp {
             let swap = if t & 0x800 != 0 { 4 } else { 0 };
             for b in 0..8 {
                 let a = ((tb + wi * 8 + b) ^ swap) & 0xFFF;
-                self.tmem[a as usize] = rd8(rdram, src.wrapping_add(wi * 8 + b));
+                self.tmem[a as usize] = m.rd8(src.wrapping_add(wi * 8 + b));
             }
             t = t.wrapping_add(dxt);
         }
     }
 
-    pub(crate) fn load_tlut(&mut self, rdram: &[u8], w: u64) {
+    pub(crate) fn load_tlut(&mut self, m: &Mem, w: u64) {
         let ti = Self::tile_index(w);
         let sl = ((w >> 44) & 0xFFF) as u16;
         let tl = ((w >> 32) & 0xFFF) as u16;
@@ -268,9 +266,8 @@ impl Rdp {
             .addr
             .wrapping_add(((tl >> 2) as u32).wrapping_mul(img.width).wrapping_add(s0).wrapping_mul(2));
         let tb16 = self.tiles[ti].tmem as u32 * 4;
-        self.tmem_ctr = (self.tmem_ctr + count) & 0xFF_FFFF;
         for i in 0..count {
-            let v = rd16(rdram, src.wrapping_add(i * 2));
+            let v = m.rd16(src.wrapping_add(i * 2));
             for k in 0..4 {
                 let a = (((tb16 + i * 4 + k) & 0x7FF) * 2) as usize;
                 self.tmem[a] = (v >> 8) as u8;

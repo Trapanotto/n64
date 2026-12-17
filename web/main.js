@@ -46,8 +46,40 @@ const romNameEl = $('rom-name');
 const statFps = $('stat-fps');
 const statSpeed = $('stat-speed');
 const statRes = $('stat-res');
+const statThreads = $('stat-threads');
 const debugBox = $('debug');
 const dropOverlay = $('drop-overlay');
+
+// ------------------------------------------------ cross-origin isolation ---
+// The threaded build needs SharedArrayBuffer, i.e. a cross-origin isolated
+// page. Hosts without COOP/COEP headers (GitHub Pages) get them from our
+// service worker (sw.js); it only takes effect after one reload. Anything
+// failing here just leaves the single-threaded build in use.
+const COI_RELOAD_KEY = 'n64-coi-reload';
+
+function ensureIsolation() {
+  if (window.crossOriginIsolated) {
+    sessionStorage.removeItem(COI_RELOAD_KEY);
+    return;
+  }
+  if (!window.isSecureContext || !('serviceWorker' in navigator)) return;
+  navigator.serviceWorker.register('sw.js').then(() => {
+    // Already controlled but still not isolated: the headers do not help
+    // here (e.g. unsupported browser); do not reload again.
+    if (navigator.serviceWorker.controller) return;
+    return navigator.serviceWorker.ready.then(() => {
+      if (sessionStorage.getItem(COI_RELOAD_KEY)) return;
+      sessionStorage.setItem(COI_RELOAD_KEY, '1');
+      window.location.reload();
+    });
+  }).catch((err) => console.warn('Service worker unavailable:', err));
+}
+
+try {
+  ensureIsolation();
+} catch (err) {
+  console.warn('Cross-origin isolation check failed:', err);
+}
 
 const worker = new Worker('emu-worker.js', { type: 'module' });
 
@@ -65,6 +97,10 @@ worker.onmessage = ({ data: msg }) => {
   switch (msg.type) {
     case 'ready':
       setMsg('Bereit. ROM auswählen oder hierher ziehen.');
+      statThreads.textContent = msg.threads ? String(msg.threads) : 'aus';
+      statThreads.title = msg.threads
+        ? `RDP rendert auf ${msg.threads} Worker-Threads`
+        : 'RDP rendert im Emulations-Thread (keine Threads verfügbar)';
       break;
     case 'fatal':
     case 'error':

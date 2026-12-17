@@ -4,6 +4,8 @@
 
 use crate::raster::{A_S, A_T, A_W, A_Z};
 use crate::tables::{dz_compress, persp_divide, z_compress, z_decompress, BAYER, MAGIC_SQUARE};
+use crate::mem::Mem;
+use crate::render::Renderer;
 use crate::*;
 
 /// Shade attribute (s15.16) to 0..255 with the 9-bit overflow clamp.
@@ -62,7 +64,7 @@ fn blend_div(num: i32, recip: u64, den: i32) -> i32 {
     }
 }
 
-impl Rdp {
+impl Renderer {
     #[inline]
     fn texcoord(&self, s: i32, t: i32, w: i32) -> (i32, i32) {
         if self.om.persp && !self.prim.rect {
@@ -218,20 +220,20 @@ impl Rdp {
 
     /// Read memory colour and coverage at framebuffer pixel index `idx`.
     #[inline(always)]
-    fn fb_read(&self, rdram: &[u8], idx: u32) -> ([i32; 3], i32) {
+    fn fb_read(&self, m: &Mem, idx: u32) -> ([i32; 3], i32) {
         let img = &self.color_img;
         let om = &self.om;
         match img.size {
             2 => {
                 let addr = img.addr.wrapping_add(idx.wrapping_mul(2)) & 0x00FF_FFFE;
-                let c = rd16(rdram, addr) as u32;
+                let c = m.rd16(addr) as u32;
                 let col = if om.needs_mem_color {
                     [expand5(c >> 11), expand5((c >> 6) & 31), expand5((c >> 1) & 31)]
                 } else {
                     [0; 3]
                 };
                 let cvg = if om.image_read {
-                    let h = *self.hidden.get((addr >> 1) as usize).unwrap_or(&0) as u32;
+                    let h = m.hid_get((addr >> 1) as usize) as u32;
                     (((c & 1) << 2) | h) as i32
                 } else {
                     7
@@ -239,13 +241,13 @@ impl Rdp {
                 (col, cvg)
             }
             3 => {
-                let c = rd32(rdram, img.addr.wrapping_add(idx.wrapping_mul(4)));
+                let c = m.rd32(img.addr.wrapping_add(idx.wrapping_mul(4)));
                 let col = [(c >> 24) as i32, ((c >> 16) & 0xFF) as i32, ((c >> 8) & 0xFF) as i32];
                 let cvg = if om.image_read { ((c >> 5) & 7) as i32 } else { 7 };
                 (col, cvg)
             }
             1 => {
-                let b = rd8(rdram, img.addr.wrapping_add(idx)) as i32;
+                let b = m.rd8(img.addr.wrapping_add(idx)) as i32;
                 ([b, b, b], 7)
             }
             _ => ([0; 3], 7),
@@ -253,7 +255,7 @@ impl Rdp {
     }
 
     #[inline(always)]
-    fn fb_write(&mut self, rdram: &mut [u8], idx: u32, x: i32, y: i32, c: [i32; 3], cvg: i32, color: bool) {
+    fn fb_write(&mut self, m: &Mem, idx: u32, x: i32, y: i32, c: [i32; 3], cvg: i32, color: bool) {
         let img = self.color_img;
         match img.size {
             2 => {
@@ -274,30 +276,27 @@ impl Rdp {
                 }
                 let cb = ((cvg >> 2) & 1) as u16;
                 let i = addr as usize;
-                if let Some(s) = rdram.get_mut(i..i + 2) {
+                if let Some(old) = m.get16(i) {
                     let v = if color {
                         (((c[0] as u16) >> 3) << 11) | (((c[1] as u16) >> 3) << 6) | (((c[2] as u16) >> 3) << 1) | cb
                     } else {
-                        (u16::from_be_bytes([s[0], s[1]]) & !1) | cb
+                        (old & !1) | cb
                     };
-                    s.copy_from_slice(&v.to_be_bytes());
-                    if let Some(h) = self.hidden.get_mut(i >> 1) {
-                        *h = (cvg & 3) as u8;
-                    }
+                    m.put16h(i, v, (cvg & 3) as u8);
                 }
             }
             3 => {
                 let addr = img.addr.wrapping_add(idx.wrapping_mul(4));
                 if color {
                     let v = ((c[0] as u32) << 24) | ((c[1] as u32) << 16) | ((c[2] as u32) << 8) | (((cvg & 7) as u32) << 5);
-                    wr32(rdram, addr, v);
+                    m.wr32(addr, v);
                 } else {
-                    wr8(rdram, addr.wrapping_add(3), ((cvg & 7) << 5) as u8);
+                    m.wr8(addr.wrapping_add(3), ((cvg & 7) << 5) as u8);
                 }
             }
             1 => {
                 if color {
-                    wr8(rdram, img.addr.wrapping_add(idx), c[0] as u8);
+                    m.wr8(img.addr.wrapping_add(idx), c[0] as u8);
                 }
             }
             _ => {}
@@ -403,7 +402,7 @@ impl Rdp {
     #[inline(always)]
     pub(crate) fn pixel<const TWO: bool, const CC: bool, const ZC: bool>(
         &mut self,
-        rdram: &mut [u8],
+        m: &Mem,
         x: i32,
         y: i32,
         mask: u8,
@@ -411,6 +410,9 @@ impl Rdp {
         cconst: [i32; 4],
     ) {
         let two = TWO;
+        if self.uses_rng {
+            self.pixel_seed(x, y);
+        }
         let comb = if CC {
             self.noise();
             cconst
@@ -462,7 +464,7 @@ impl Rdp {
         let img = self.color_img;
         let idx = (y as u32).wrapping_mul(img.width).wrapping_add(x as u32);
         let (mem, memcvg) = if om.needs_mem_color || om.image_read {
-            self.fb_read(rdram, idx)
+            self.fb_read(m, idx)
         } else {
             ([0; 3], 7)
         };
@@ -478,8 +480,8 @@ impl Rdp {
         let overflow;
         let blend_en;
         if ZC {
-            let zw = rd16(rdram, zaddr) as u32;
-            let zh = *self.hidden.get((zaddr >> 1) as usize).unwrap_or(&0) as u32;
+            let zw = m.rd16(zaddr) as u32;
+            let zh = m.hid_get((zaddr >> 1) as usize) as u32;
             let oz = z_decompress(zw >> 2);
             let dzmem = 1u32 << (((zw & 3) << 2) | zh);
             let dzmax = (dzmem.max(1 << dz_enc)) << 3;
@@ -537,17 +539,11 @@ impl Rdp {
             _ => memcvg,
         };
         let color_write = !(om.color_on_cvg && !overflow);
-        self.fb_write(rdram, idx, x, y, out, fcvg, color_write);
+        self.fb_write(m, idx, x, y, out, fcvg, color_write);
 
         if om.z_update {
             let zv = ((z_compress(sz) << 2) | (dz_enc >> 2)) as u16;
-            let i = zaddr as usize;
-            if let Some(s) = rdram.get_mut(i..i + 2) {
-                s.copy_from_slice(&zv.to_be_bytes());
-                if let Some(h) = self.hidden.get_mut(i >> 1) {
-                    *h = (dz_enc & 3) as u8;
-                }
-            }
+            m.put16h(zaddr as usize, zv, (dz_enc & 3) as u8);
         }
     }
 }

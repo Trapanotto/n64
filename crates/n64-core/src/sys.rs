@@ -7,7 +7,7 @@ use crate::pi::Pi;
 use crate::si::Si;
 use crate::vi::Vi;
 use n64_common::*;
-use n64_rdp::Rdp;
+use n64_rdp::{Rdp, Rdram};
 use n64_rsp::{Rsp, RspHost};
 
 pub const EV_VI: usize = 0;
@@ -23,7 +23,9 @@ pub struct System {
     pub now: u64,
     pub next_event: u64,
     pub ev: [u64; 4],
-    pub rdram: Vec<u8>,
+    /// RDRAM. Every access goes through [`Rdram`], which keeps queued RDP
+    /// work (renderer threads) unobservable.
+    pub rdram: Rdram,
     pub rsp: Rsp,
     pub rdp: Rdp,
     pub mi: Mi,
@@ -50,7 +52,7 @@ pub struct System {
 /// pattern (`phase` as in `N64::rsp_phase`), and the batch ends after the
 /// cycle in which the RSP sets MI dirty.
 pub struct Host<'a, const TIMED: bool = false> {
-    pub rdram: &'a mut [u8],
+    pub rdram: &'a mut Rdram,
     pub rdp: &'a mut Rdp,
     pub mi: &'a mut Mi,
     /// Current time in CPU cycles (for RDP counters).
@@ -66,8 +68,16 @@ pub fn rcp_time(cpu_cycles: u64) -> u64 {
 
 impl<const TIMED: bool> RspHost for Host<'_, TIMED> {
     #[inline]
-    fn rdram(&mut self) -> &mut [u8] {
-        self.rdram
+    fn rdram_len(&self) -> usize {
+        self.rdram.len()
+    }
+    #[inline]
+    fn rdram_read(&mut self, addr: usize, len: usize) -> &[u8] {
+        self.rdram.slice(addr, len)
+    }
+    #[inline]
+    fn rdram_write(&mut self, addr: usize, len: usize) -> &mut [u8] {
+        self.rdram.slice_mut(addr, len)
     }
     #[inline(always)]
     fn tick(&mut self) {
@@ -134,7 +144,7 @@ impl System {
             now: 0,
             next_event: NEVER,
             ev: [NEVER; 4],
-            rdram: vec![0; RDRAM_SIZE],
+            rdram: Rdram::new(RDRAM_SIZE),
             rsp: Rsp::new(),
             rdp: Rdp::new(),
             mi: Mi::new(),
@@ -354,8 +364,8 @@ impl System {
         let end = base + self.mi.init_len + 1;
         for b in a..end {
             let addr = ((base & !0x7FF) | (b & 0x7FF)) as usize;
-            if let Some(d) = self.rdram.get_mut(addr) {
-                *d = (pat >> (56 - 8 * (b & 7))) as u8;
+            if addr < self.rdram.len() {
+                self.rdram.write::<1>(addr, [(pat >> (56 - 8 * (b & 7))) as u8]);
             }
         }
     }
@@ -374,7 +384,7 @@ impl System {
             }
             let sh = 24 - 8 * (a & 3) - 8 * (bytes - 1);
             for i in 0..bytes {
-                self.rdram[(a + i) as usize] = (word >> (sh + 8 * (bytes - 1 - i))) as u8;
+                self.rdram.write::<1>((a + i) as usize, [(word >> (sh + 8 * (bytes - 1 - i))) as u8]);
             }
             return;
         }
@@ -421,7 +431,7 @@ impl Bus for System {
     #[inline]
     fn read_u8(&mut self, a: u32) -> u8 {
         if (a as usize) < RDRAM_SIZE {
-            return self.rdram[a as usize];
+            return self.rdram.read::<1>(a as usize)[0];
         }
         let a = pi_subword_addr(a);
         (self.read_slow(a & !3) >> (24 - 8 * (a & 3))) as u8
@@ -430,8 +440,7 @@ impl Bus for System {
     #[inline]
     fn read_u16(&mut self, a: u32) -> u16 {
         if (a as usize) < RDRAM_SIZE {
-            let i = a as usize;
-            return u16::from_be_bytes([self.rdram[i], self.rdram[i + 1]]);
+            return u16::from_be_bytes(self.rdram.read(a as usize));
         }
         let a = pi_subword_addr(a);
         (self.read_slow(a & !3) >> (16 - 8 * (a & 2))) as u16
@@ -440,7 +449,7 @@ impl Bus for System {
     #[inline]
     fn read_u32(&mut self, a: u32) -> u32 {
         if (a as usize) < RDRAM_SIZE {
-            return be32(&self.rdram, a as usize);
+            return u32::from_be_bytes(self.rdram.read(a as usize));
         }
         self.read_slow(a & !3)
     }
@@ -448,10 +457,7 @@ impl Bus for System {
     #[inline]
     fn read_u64(&mut self, a: u32) -> u64 {
         if (a as usize) < RDRAM_SIZE {
-            let i = a as usize;
-            let mut b = [0u8; 8];
-            b.copy_from_slice(&self.rdram[i..i + 8]);
-            return u64::from_be_bytes(b);
+            return u64::from_be_bytes(self.rdram.read(a as usize));
         }
         let a = a & !3;
         ((self.read_slow(a) as u64) << 32) | self.read_slow(a.wrapping_add(4)) as u64
@@ -460,7 +466,7 @@ impl Bus for System {
     #[inline]
     fn write_u8(&mut self, a: u32, v: u8) {
         if (a as usize) < RDRAM_SIZE && !self.mi.init_mode {
-            self.rdram[a as usize] = v;
+            self.rdram.write(a as usize, [v]);
             return;
         }
         self.sub_store(a, 1, (v as u32) << (24 - 8 * (a & 3)));
@@ -469,8 +475,7 @@ impl Bus for System {
     #[inline]
     fn write_u16(&mut self, a: u32, v: u16) {
         if (a as usize) < RDRAM_SIZE && !self.mi.init_mode {
-            let i = a as usize;
-            self.rdram[i..i + 2].copy_from_slice(&v.to_be_bytes());
+            self.rdram.write(a as usize, v.to_be_bytes());
             return;
         }
         self.sub_store(a, 2, (v as u32) << (16 - 8 * (a & 2)));
@@ -479,7 +484,7 @@ impl Bus for System {
     #[inline]
     fn store_u8(&mut self, a: u32, reg: u64) {
         if (a as usize) < RDRAM_SIZE && !self.mi.init_mode {
-            self.rdram[a as usize] = reg as u8;
+            self.rdram.write(a as usize, [reg as u8]);
             return;
         }
         self.sub_store(a, 1, (reg as u32) << (24 - 8 * (a & 3)));
@@ -488,8 +493,7 @@ impl Bus for System {
     #[inline]
     fn store_u16(&mut self, a: u32, reg: u64) {
         if (a as usize) < RDRAM_SIZE && !self.mi.init_mode {
-            let i = a as usize;
-            self.rdram[i..i + 2].copy_from_slice(&(reg as u16).to_be_bytes());
+            self.rdram.write(a as usize, (reg as u16).to_be_bytes());
             return;
         }
         self.sub_store(a, 2, (reg as u32) << (16 - 8 * (a & 2)));
@@ -501,7 +505,7 @@ impl Bus for System {
             if self.mi.init_mode {
                 return self.rdram_repeat_write(a, (v as u64) << 32 | v as u64);
             }
-            put32(&mut self.rdram, a as usize, v);
+            self.rdram.write(a as usize, v.to_be_bytes());
             return;
         }
         self.write_slow(a & !3, v);
@@ -513,8 +517,7 @@ impl Bus for System {
             if self.mi.init_mode {
                 return self.rdram_repeat_write(a, v);
             }
-            let i = a as usize;
-            self.rdram[i..i + 8].copy_from_slice(&v.to_be_bytes());
+            self.rdram.write(a as usize, v.to_be_bytes());
             return;
         }
         let a = a & !3;

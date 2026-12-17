@@ -8,3 +8,7 @@ n64-common = { path = "../n64-common" }
 n64-cpu = { path = "../n64-cpu" }
 n64-rsp = { path = "../n64-rsp" }
 n64-rdp = { path = "../n64-rdp" }
+
+[features]
+# Debugging aid: check every RDP memory access against the hazard ranges.
+rdp-audit = ["n64-rdp/audit"]

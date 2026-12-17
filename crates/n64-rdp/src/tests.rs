@@ -130,19 +130,19 @@ fn z_block(z: i32, dzdx: i32, dzde: i32, dzdy: i32) -> Vec<u64> {
 
 struct H {
     rdp: Rdp,
-    ram: Vec<u8>,
+    ram: Rdram,
     dmem: Vec<u8>,
 }
 
 impl H {
     fn new() -> Self {
-        Self { rdp: Rdp::new(), ram: vec![0; RAM], dmem: vec![0; 4096] }
+        Self { rdp: Rdp::new(), ram: Rdram::new(RAM), dmem: vec![0; 4096] }
     }
     /// Write commands at CMD and run them. Returns the interrupt flag.
     fn exec(&mut self, cmds: &[u64]) -> bool {
         for (i, c) in cmds.iter().enumerate() {
             let a = CMD as usize + i * 8;
-            self.ram[a..a + 8].copy_from_slice(&c.to_be_bytes());
+            self.ram.bytes_mut()[a..a + 8].copy_from_slice(&c.to_be_bytes());
         }
         self.rdp.write_reg(DPC_START, CMD);
         self.rdp.write_reg(DPC_END, CMD + cmds.len() as u32 * 8);
@@ -151,19 +151,21 @@ impl H {
         assert!(!self.rdp.pending());
         irq
     }
-    fn px16(&self, x: u32, y: u32) -> u16 {
+    fn px16(&mut self, x: u32, y: u32) -> u16 {
         let a = (FB + (y * W + x) * 2) as usize;
-        u16::from_be_bytes([self.ram[a], self.ram[a + 1]])
+        let r = self.ram.bytes();
+        u16::from_be_bytes([r[a], r[a + 1]])
     }
-    fn px32(&self, x: u32, y: u32) -> u32 {
+    fn px32(&mut self, x: u32, y: u32) -> u32 {
         let a = (FB + (y * W + x) * 4) as usize;
-        u32::from_be_bytes([self.ram[a], self.ram[a + 1], self.ram[a + 2], self.ram[a + 3]])
+        let r = self.ram.bytes();
+        u32::from_be_bytes([r[a], r[a + 1], r[a + 2], r[a + 3]])
     }
-    fn hidden16(&self, x: u32, y: u32) -> u8 {
-        self.rdp.hidden_bits()[((FB + (y * W + x) * 2) >> 1) as usize]
+    fn hidden16(&mut self, x: u32, y: u32) -> u8 {
+        self.ram.hidden_bits()[((FB + (y * W + x) * 2) >> 1) as usize]
     }
     fn put16(&mut self, addr: u32, v: u16) {
-        self.ram[addr as usize..addr as usize + 2].copy_from_slice(&v.to_be_bytes());
+        self.ram.bytes_mut()[addr as usize..addr as usize + 2].copy_from_slice(&v.to_be_bytes());
     }
 }
 
@@ -281,8 +283,8 @@ fn zero_coverage_after_cvg_times_alpha_is_not_written() {
     // CI8 texture, 2x1: index 0 -> transparent black, index 1 -> opaque red.
     h.put16(TEX + 0x100, 0x0000);
     h.put16(TEX + 0x102, 0xF801);
-    h.ram[TEX as usize] = 0;
-    h.ram[TEX as usize + 1] = 1;
+    h.ram.bytes_mut()[TEX as usize] = 0;
+    h.ram.bytes_mut()[TEX as usize + 1] = 1;
     let mut c = vec![
         color_image(2, W as u64, ZB),
         scissor(0, 0, 256, 256),
@@ -314,9 +316,9 @@ fn zero_coverage_after_cvg_times_alpha_is_not_written() {
     h.exec(&c);
     assert_eq!(h.px16(0, 0), 0x07C1, "alpha-0 texel must not be written");
     assert_eq!(h.px16(1, 0) >> 1, 0xF801 >> 1, "opaque texel is written");
-    let z = |x: u32| {
+    let mut z = |x: u32| {
         let a = (ZB + x * 2) as usize;
-        u16::from_be_bytes([h.ram[a], h.ram[a + 1]])
+        u16::from_be_bytes([h.ram.bytes_mut()[a], h.ram.bytes_mut()[a + 1]])
     };
     assert_eq!(z(0), 0xFFFC, "Z not updated for the rejected pixel");
     assert_ne!(z(1), 0xFFFC);
@@ -331,10 +333,10 @@ fn triangle_coverage_mask_partial_edges() {
     c.extend(flat_modes());
     c.extend(tri_edges(0x08, true, 8, 8, 0, 0x38000, 0, 0, 0, 0x38000, 0));
     h.exec(&c);
-    let cvg = |h: &H, x| (((h.px16(x, 0) & 1) << 2) as u8) | h.hidden16(x, 0);
-    assert_eq!(cvg(&h, 0), 7);
-    assert_eq!(cvg(&h, 2), 7);
-    assert_eq!(cvg(&h, 3), 3); // 4 samples -> stored 3
+    let cvg = |h: &mut H, x| (((h.px16(x, 0) & 1) << 2) as u8) | h.hidden16(x, 0);
+    assert_eq!(cvg(&mut h, 0), 7);
+    assert_eq!(cvg(&mut h, 2), 7);
+    assert_eq!(cvg(&mut h, 3), 3); // 4 samples -> stored 3
     assert_eq!(h.px16(4, 0), 0);
 }
 
@@ -440,7 +442,7 @@ fn texrect_1cycle_ci8_tlut() {
         h.put16(TEX + 0x100 + i as u32 * 2, *p);
     }
     for i in 0..16u32 {
-        h.ram[(TEX + i) as usize] = ((i * 3) % 8) as u8;
+        h.ram.bytes_mut()[(TEX + i) as usize] = ((i * 3) % 8) as u8;
     }
     let mut c = setup16();
     c.extend([
@@ -467,8 +469,8 @@ fn texrect_1cycle_ci8_tlut() {
 fn texrect_bilinear_midpoint() {
     // 2x1 I8 texture (0, 200); bilinear at s = 0.5 gives 100.
     let mut h = H::new();
-    h.ram[TEX as usize] = 0;
-    h.ram[TEX as usize + 1] = 200;
+    h.ram.bytes_mut()[TEX as usize] = 0;
+    h.ram.bytes_mut()[TEX as usize + 1] = 200;
     let c = vec![
         color_image(3, W as u64, FB),
         scissor(0, 0, 256, 256),
@@ -523,9 +525,9 @@ fn zbuffer_rejection() {
     assert_eq!(h.px16(7, 7), green);
     assert_eq!(h.px16(9, 9), green);
     // Z buffer holds the compressed nearest depth.
-    let z = |x: u32, y: u32| {
+    let mut z = |x: u32, y: u32| {
         let a = (ZB + (y * W + x) * 2) as usize;
-        u16::from_be_bytes([h.ram[a], h.ram[a + 1]]) >> 2
+        u16::from_be_bytes([h.ram.bytes_mut()[a], h.ram.bytes_mut()[a + 1]]) >> 2
     };
     assert_eq!(z(1, 1) as u32, crate::tables::z_compress(0x100 << 3));
     assert_eq!(z(7, 7) as u32, crate::tables::z_compress(0x80 << 3));
@@ -607,7 +609,7 @@ fn command_split_across_end_writes() {
     c.extend(box_tri(0x08, 0, 0, 4, 4));
     for (i, w) in c.iter().enumerate() {
         let a = CMD as usize + i * 8;
-        h.ram[a..a + 8].copy_from_slice(&w.to_be_bytes());
+        h.ram.bytes_mut()[a..a + 8].copy_from_slice(&w.to_be_bytes());
     }
     let split = c.len() - 2; // two words of the triangle missing
     h.rdp.write_reg(DPC_START, CMD);
@@ -688,7 +690,7 @@ fn dpc_status_and_registers() {
     c.extend([other_modes(3, 0, 0), fill_color(0xFFFF_FFFF), fill_rect(0, 0, 0, 0)]);
     for (i, w) in c.iter().enumerate() {
         let a = CMD as usize + i * 8;
-        h.ram[a..a + 8].copy_from_slice(&w.to_be_bytes());
+        h.ram.bytes_mut()[a..a + 8].copy_from_slice(&w.to_be_bytes());
     }
     h.rdp.write_reg(DPC_STATUS, WSTATUS_SET_FREEZE | WSTATUS_SET_FLUSH);
     let st = h.rdp.read_reg(DPC_STATUS);
@@ -764,7 +766,7 @@ fn malformed_commands_do_not_panic() {
     h.exec(&cmds);
     // Small RDRAM slice with images pointing out of range.
     let mut rdp = Rdp::new();
-    let mut ram = vec![0u8; 0x2000];
+    let mut ram = Rdram::new(0x2000);
     let c = [
         color_image(2, 1024, 0xFF_FFF0),
         scissor(0, 0, 4095, 4095),
@@ -774,12 +776,12 @@ fn malformed_commands_do_not_panic() {
         fill_rect(0, 0, 4095, 40),
     ];
     for (i, w) in c.iter().enumerate() {
-        ram[i * 8..i * 8 + 8].copy_from_slice(&w.to_be_bytes());
+        ram.bytes_mut()[i * 8..i * 8 + 8].copy_from_slice(&w.to_be_bytes());
     }
     rdp.write_reg(DPC_START, 0);
     rdp.write_reg(DPC_END, c.len() as u32 * 8);
     rdp.run(&mut ram, &[]);
-    assert_eq!(rdp.hidden_bits().len(), 0x1000);
+    assert_eq!(ram.hidden_bits().len(), 0x1000);
 }
 
 #[test]
@@ -855,5 +857,164 @@ fn texrect_1cycle_alpha_times_lod_fraction() {
                 }
             }
         }
+    }
+}
+
+// ---- renderer threads ------------------------------------------------------
+
+/// Run `cmds` (split into `chunks` submissions) with `threads` renderer
+/// threads; returns RDRAM, hidden bits and all DPC registers.
+fn run_threaded(cmds: &[u64], threads: usize, chunks: usize) -> (Vec<u8>, Vec<u8>, Vec<u32>) {
+    let mut h = H::new();
+    assert_eq!(h.rdp.set_threads(&mut h.ram, threads), threads);
+    for (i, w) in cmds.iter().enumerate() {
+        let a = CMD as usize + i * 8;
+        h.ram.write(a, w.to_be_bytes());
+    }
+    h.rdp.write_reg(DPC_START, CMD);
+    let mut regs = Vec::new();
+    for k in 1..=chunks {
+        let n = cmds.len() * k / chunks;
+        h.rdp.set_time(k as u64 * 1000);
+        h.rdp.write_reg(DPC_END, CMD + n as u32 * 8);
+        h.rdp.run(&mut h.ram, &h.dmem);
+        regs.extend((0..8).map(|r| h.rdp.read_reg(r)));
+    }
+    h.rdp.set_time(1 << 30);
+    regs.extend((0..8).map(|r| h.rdp.read_reg(r)));
+    let ram = h.ram.bytes().to_vec();
+    let hid = h.ram.hidden_bits().to_vec();
+    // Switching back to inline rendering keeps the state.
+    h.rdp.set_threads(&mut h.ram, 0);
+    (ram, hid, regs)
+}
+
+/// Random command streams (including render-to-texture, Z/colour aliasing,
+/// pixels beyond the image width and COMBINED carry) give identical memory,
+/// hidden bits and registers with any number of renderer threads.
+#[test]
+fn threads_match_inline_rendering() {
+    for seed in 1..25u64 {
+        let mut x: u64 = 0xD1B5_4A32_D192_ED03 ^ seed.wrapping_mul(0x9E37_79B9);
+        let mut cmds = setup16();
+        cmds.push(mask_image(ZB));
+        for _ in 0..1200 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let mut w = x;
+            let op = (w >> 56) & 0x3F;
+            let addr = [FB, ZB, TEX, FB + 0x800][(x >> 20 & 3) as usize];
+            match op {
+                0x2D => w = scissor(0, 0, [256, 300, 64][(x >> 9) as usize % 3], 256),
+                0x3F => w = color_image(1 + (x & 3) % 3, [W as u64, 32][(x >> 5 & 1) as usize], addr),
+                0x3D => w = (w & !0x3FF_FFFF) | addr as u64,
+                0x3E => w = mask_image([ZB, FB][(x >> 7 & 1) as usize]),
+                _ => {}
+            }
+            if x & 3 == 0 {
+                w = (w & !(0x3F << 56)) | ((0x08 + (x >> 8 & 7)) << 56);
+            }
+            cmds.push(w);
+        }
+        let base = run_threaded(&cmds, 0, 1);
+        for (threads, chunks) in [(1, 3), (2, 1), (3, 7), (4, 2)] {
+            let r = run_threaded(&cmds, threads, chunks);
+            let inline = run_threaded(&cmds, 0, chunks);
+            assert!(inline.0 == base.0 && inline.1 == base.1);
+            assert!(r.0 == base.0, "seed {seed}: RDRAM differs with {threads} threads");
+            assert!(r.1 == base.1, "seed {seed}: hidden bits differ with {threads} threads");
+            assert_eq!(r.2, inline.2, "seed {seed}: registers");
+        }
+    }
+}
+
+/// Keeps the workers busy: `n` 2-cycle rectangles over the colour image.
+fn busy_work(n: usize) -> Vec<u64> {
+    let mut c = vec![other_modes(1, 0, 0), combine_pass(4, 4)];
+    for _ in 0..n {
+        c.push(fill_rect(0, 0, 63 << 2, 63 << 2));
+    }
+    c
+}
+
+/// The CPU reads the framebuffer right after the commands drawing it were
+/// submitted: it must see the rendered pixels.
+#[test]
+fn hazard_cpu_reads_framebuffer_after_submission() {
+    for threads in [1, 3] {
+        let mut h = H::new();
+        h.rdp.set_threads(&mut h.ram, threads);
+        let mut c = setup16();
+        c.extend(busy_work(200));
+        c.extend([other_modes(3, 0, 0), fill_color(0x1235_1235), fill_rect(0, 0, 63 << 2, 63 << 2)]);
+        h.exec(&c);
+        // Read exactly like the CPU bus does (no full join).
+        let last = (FB + (63 * W + 63) * 2) as usize;
+        assert_eq!(h.ram.read::<2>(last), [0x12, 0x35]);
+        assert_eq!(h.ram.read::<2>(FB as usize), [0x12, 0x35]);
+    }
+}
+
+/// The CPU overwrites a texture right after a load from it was submitted:
+/// the load must still see the old texels.
+#[test]
+fn hazard_cpu_overwrites_texture_after_submission() {
+    for threads in [1, 3] {
+        let mut h = H::new();
+        let tex = rgba16_texture(&mut h);
+        h.rdp.set_threads(&mut h.ram, threads);
+        let mut c = setup16();
+        c.extend(busy_work(200));
+        c.extend([
+            tex_image(0, 2, 4, TEX),
+            set_tile(0, 2, 1, 0, 0),
+            load_tile(0, 0, 0, 3 << 2, 3 << 2),
+            other_modes(2, 0, 0),
+        ]);
+        c.extend(tex_rect(0, 10 << 2, 10 << 2, 13 << 2, 13 << 2, 0, 0, 4 << 10, 1 << 10));
+        h.exec(&c);
+        for i in 0..16 {
+            h.ram.write(TEX as usize + i * 2, [0xAB, 0xCD]);
+        }
+        for j in 0..4 {
+            for i in 0..4 {
+                assert_eq!(h.px16(10 + i, 10 + j), tex[(j * 4 + i) as usize], "({i},{j})");
+            }
+        }
+    }
+}
+
+/// A texture is loaded from a framebuffer rendered just before (by other
+/// workers' scanlines) and drawn into a second image.
+#[test]
+fn hazard_texture_load_from_rendered_framebuffer() {
+    let mut c = setup16();
+    c.extend(busy_work(50));
+    c.extend([
+        color_image(2, 16, TEX),
+        scissor(0, 0, 16 << 2, 16 << 2),
+        other_modes(3, 0, 0),
+    ]);
+    for y in 0..16u64 {
+        c.push(fill_color(0x0801_0801 * (y as u32 + 1)));
+        c.push(fill_rect(0, y << 2, 15 << 2, y << 2));
+    }
+    c.extend([
+        color_image(2, W as u64, FB),
+        scissor(0, 0, W as u64 * 4, W as u64 * 4),
+        tex_image(0, 2, 16, TEX),
+        set_tile(0, 2, 4, 0, 0),
+        load_tile(0, 0, 0, 15 << 2, 15 << 2),
+        other_modes(2, 0, 0),
+    ]);
+    c.extend(tex_rect(0, 20 << 2, 20 << 2, 35 << 2, 35 << 2, 0, 0, 4 << 10, 1 << 10));
+    let base = run_threaded(&c, 0, 1);
+    for y in 0..16usize {
+        let a = (FB as usize) + ((20 + y) * W as usize + 20) * 2;
+        assert_eq!(u16::from_be_bytes([base.0[a], base.0[a + 1]]), 0x0801u16.wrapping_mul(y as u16 + 1));
+    }
+    for threads in [1, 2, 4] {
+        assert!(run_threaded(&c, threads, 1).0 == base.0, "{threads} threads");
     }
 }

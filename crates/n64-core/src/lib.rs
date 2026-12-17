@@ -313,9 +313,24 @@ impl N64 {
         self.sys.now
     }
 
-    /// Read RDRAM (debugging).
-    pub fn rdram(&self) -> &[u8] {
-        &self.sys.rdram
+    /// Read RDRAM (debugging; waits for queued RDP work).
+    pub fn rdram(&mut self) -> &[u8] {
+        self.sys.rdram.bytes()
+    }
+
+    /// Render RDP output on `n` worker threads (0 = inline on the calling
+    /// thread, the default). Emulation results are identical for every
+    /// setting; only the wall-clock speed changes. Can be called at any time
+    /// between `run_*` calls. Returns the number of threads now in use
+    /// (0 where threads are unavailable, e.g. single-threaded WebAssembly).
+    pub fn set_rdp_threads(&mut self, n: usize) -> usize {
+        let sys = &mut self.sys;
+        sys.rdp.set_threads(&mut sys.rdram, n)
+    }
+
+    /// Number of RDP renderer threads (0 = inline).
+    pub fn rdp_threads(&self) -> usize {
+        self.sys.rdp.threads()
     }
 }
 

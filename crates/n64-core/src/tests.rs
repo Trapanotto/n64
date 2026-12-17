@@ -105,7 +105,7 @@ fn pi_dma_and_interrupt_timing() {
     s.write_u32(0x0460_0004, 0x1000_0100); // CART
     s.write_u32(0x0460_000C, 0x3F); // WR_LEN: cart -> RDRAM, 64 bytes
     let rom = s.cart.rom.clone();
-    assert_eq!(&s.rdram[0x1000..0x1040], &rom[0x100..0x140]);
+    assert_eq!(&s.rdram.bytes_mut()[0x1000..0x1040], &rom[0x100..0x140]);
     assert_eq!(s.read_u32(0x0460_0010) & 1, 1, "busy");
     assert_eq!(s.mi.intr & MI_INTR_PI, 0);
     let due = s.ev[crate::sys::EV_PI];
@@ -124,17 +124,17 @@ fn pi_dma_and_interrupt_timing() {
 #[test]
 fn pi_dma_misaligned_dram_drops_tail_of_first_block() {
     let mut s = sys();
-    s.rdram[0x1000..0x1200].fill(0xAA);
+    s.rdram.bytes_mut()[0x1000..0x1200].fill(0xAA);
     s.write_u32(0x0460_0000, 0x1016); // DRAM, misaligned by 6
     s.write_u32(0x0460_0004, 0x1000_0000);
     s.write_u32(0x0460_000C, 200 - 1);
     let rom = s.cart.rom.clone();
     // First block: 122 bytes read, only 116 written; the next block resumes
     // at the following 8-byte boundary with the next cart byte.
-    assert_eq!(&s.rdram[0x1016..0x1016 + 116], &rom[..116]);
-    assert!(s.rdram[0x1016 + 116..0x1016 + 122].iter().all(|&b| b == 0xAA));
-    assert_eq!(&s.rdram[0x1016 + 122..0x1016 + 200], &rom[122..200]);
-    assert_eq!(s.rdram[0x1016 + 200], 0xAA);
+    assert_eq!(&s.rdram.bytes_mut()[0x1016..0x1016 + 116], &rom[..116]);
+    assert!(s.rdram.bytes_mut()[0x1016 + 116..0x1016 + 122].iter().all(|&b| b == 0xAA));
+    assert_eq!(&s.rdram.bytes_mut()[0x1016 + 122..0x1016 + 200], &rom[122..200]);
+    assert_eq!(s.rdram.bytes_mut()[0x1016 + 200], 0xAA);
     assert_eq!(s.read_u32(0x0460_0004), 0x1000_0000 + 200);
     assert_eq!(s.read_u32(0x0460_0000), 0x1016 + 202);
 }
@@ -143,13 +143,13 @@ fn joy_block(s: &mut System, block: &[u8]) -> [u8; 64] {
     let mut b = [0u8; 64];
     b[..block.len()].copy_from_slice(block);
     b[63] = 1;
-    s.rdram[0x2000..0x2040].copy_from_slice(&b);
+    s.rdram.bytes_mut()[0x2000..0x2040].copy_from_slice(&b);
     s.write_u32(0x0480_0000, 0x2000);
     s.write_u32(0x0480_0010, 0); // PIF_ADDR_WR64B
     s.write_u32(0x0480_0000, 0x3000);
     s.write_u32(0x0480_0004, 0); // PIF_ADDR_RD64B
     let mut out = [0u8; 64];
-    out.copy_from_slice(&s.rdram[0x3000..0x3040]);
+    out.copy_from_slice(&s.rdram.bytes_mut()[0x3000..0x3040]);
     out
 }
 
@@ -176,7 +176,7 @@ fn si_joybus_controller() {
     s.si.ports[0].buttons = buttons::START;
     s.write_u32(0x0480_0000, 0x1000);
     s.write_u32(0x0480_0004, 0);
-    assert_eq!(&s.rdram[0x1004..0x1006], &[0x10, 0x00]);
+    assert_eq!(&s.rdram.bytes_mut()[0x1004..0x1006], &[0x10, 0x00]);
     // SI interrupt after a delay
     let due = s.ev[crate::sys::EV_SI];
     assert_eq!(s.read_u32(0x0480_0018) & 1, 1);
@@ -264,8 +264,8 @@ fn vi_frame_conversion() {
     s.write_u32(0x0440_0028, 0x0025_01FF);
     s.write_u32(0x0440_0030, 0x200);
     s.write_u32(0x0440_0034, 0x400);
-    s.rdram[0] = 0xF8;
-    s.rdram[1] = 0x01; // pure red, 5551
+    s.rdram.bytes_mut()[0] = 0xF8;
+    s.rdram.bytes_mut()[1] = 0x01; // pure red, 5551
     s.service_at(4_000_000);
     assert_eq!((s.vi.width, s.vi.height), (320, 240));
     assert_eq!(&s.vi.frame[..4], &[255, 0, 0, 255]);
@@ -280,7 +280,7 @@ fn ai_fifo_and_audio() {
     let mut s = sys();
     s.service_at(100);
     for i in 0..16usize {
-        s.rdram[0x4000 + i * 2..0x4002 + i * 2].copy_from_slice(&((i as i16) * 100).to_be_bytes());
+        s.rdram.bytes_mut()[0x4000 + i * 2..0x4002 + i * 2].copy_from_slice(&((i as i16) * 100).to_be_bytes());
     }
     s.write_u32(0x0450_0010, 1000); // DACRATE -> VI/1001 Hz
     assert_eq!(s.ai.sample_rate(), (48_681_812u64 / 1001) as u32);
@@ -412,12 +412,12 @@ fn smoke_synthetic_rom() {
 #[test]
 fn mi_repeat_mode_repeats_next_rdram_write() {
     let mut s = sys();
-    s.rdram[0x1000..0x1100].fill(0xFF);
+    s.rdram.bytes_mut()[0x1000..0x1100].fill(0xFF);
     s.write_u32(0x0430_0000, 0x100 | (10 - 1)); // repeat mode, 10 bytes
     assert_eq!(s.read_u32(0x0430_0000) & 0x80, 0x80);
     s.write_u32(0x1004, 0x1234_5678);
     // Bytes 4..10 relative to the aligned doubleword, word pattern repeated.
-    assert_eq!(&s.rdram[0x1000..0x100C], &[0xFF, 0xFF, 0xFF, 0xFF, 0x12, 0x34, 0x56, 0x78, 0x12, 0x34, 0xFF, 0xFF]);
+    assert_eq!(&s.rdram.bytes_mut()[0x1000..0x100C], &[0xFF, 0xFF, 0xFF, 0xFF, 0x12, 0x34, 0x56, 0x78, 0x12, 0x34, 0xFF, 0xFF]);
     assert_eq!(s.read_u32(0x0430_0000) & 0x80, 0, "one-shot");
     s.write_u32(0x1004, 0);
     assert_eq!(s.read_u32(0x1008), 0x1234_FFFF);
