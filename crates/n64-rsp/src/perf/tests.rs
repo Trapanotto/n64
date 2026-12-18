@@ -364,7 +364,7 @@ fn scenario(seed: u64, stop_on_dirty: bool) -> (u64, usize) {
 fn random_programs_match_exact_core() {
     let (mut cyc, mut ev) = (0, 0);
     for s in 0..3000u64 {
-        let (c, e) = scenario(0x5EED_0000 + s * 0x9E37_79B9_7F4A_7C15, false);
+        let (c, e) = scenario(0x5EED_0000u64.wrapping_add(s.wrapping_mul(0x9E37_79B9_7F4A_7C15)), false);
         cyc += c;
         ev += e;
     }
@@ -374,6 +374,6 @@ fn random_programs_match_exact_core() {
 #[test]
 fn random_programs_match_exact_core_with_stops() {
     for s in 0..1500u64 {
-        scenario(0xD1A7_0000 + s * 0x9E37_79B9_7F4A_7C15, true);
+        scenario(0xD1A7_0000u64.wrapping_add(s.wrapping_mul(0x9E37_79B9_7F4A_7C15)), true);
     }
 }
