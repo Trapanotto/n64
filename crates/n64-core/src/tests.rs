@@ -530,3 +530,31 @@ fn pif_cic_6105_challenge() {
     // mag 0 with sgn 0 → stays on LUT0: key = LUT0[0] = 4.
     assert_eq!(r[1], 0x4);
 }
+
+#[test]
+fn si_eeprom_16k_size_and_type() {
+    // Block 200 is beyond a 4 Kbit part (64 blocks) but valid for 16 Kbit.
+    let wr = vec![0u8, 0, 0, 0, 10, 1, 0x05, 200, 9, 8, 7, 6, 5, 4, 3, 2, 0xFF, 0xFE];
+    let rd = vec![0u8, 0, 0, 0, 2, 8, 0x04, 200, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFE];
+    let st = [0u8, 0, 0, 0, 1, 3, 0x00, 0, 0, 0, 0xFE];
+    let mut s = sys();
+    joy_block(&mut s, &wr);
+    assert_eq!(s.si.eeprom_gen, 0);
+    assert!(s.si.eeprom.iter().all(|&b| b == 0));
+    assert_eq!(&joy_block(&mut s, &st)[7..9], &[0x00, 0x80]);
+    s.si.eeprom_16k = true;
+    joy_block(&mut s, &wr);
+    assert_eq!(s.si.eeprom_gen, 1);
+    assert_eq!(&s.si.eeprom[1600..1608], &[9, 8, 7, 6, 5, 4, 3, 2]);
+    assert_eq!(&joy_block(&mut s, &rd)[8..16], &[9, 8, 7, 6, 5, 4, 3, 2]);
+    assert_eq!(&joy_block(&mut s, &st)[7..9], &[0x00, 0xC0]);
+}
+
+#[test]
+fn eeprom_16k_detected_by_game_id() {
+    let mut rom = vec![0u8; 0x1000];
+    rom[0x3B..0x3F].copy_from_slice(b"NFUE");
+    assert!(crate::Cartridge::new(rom.clone()).unwrap().eeprom_16k());
+    rom[0x3B..0x3F].copy_from_slice(b"CZLE");
+    assert!(!crate::Cartridge::new(rom).unwrap().eeprom_16k());
+}

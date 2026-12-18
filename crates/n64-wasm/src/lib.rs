@@ -18,6 +18,7 @@ struct Global {
     error: Vec<u8>,
     audio: Vec<i16>,
     debug: Vec<u8>,
+    save: Vec<u8>,
     /// Timing model, applied to every loaded machine.
     accuracy: Accuracy,
     /// RDP renderer threads, applied to every loaded machine.
@@ -29,6 +30,7 @@ static mut GLOBAL: Global = Global {
     error: Vec::new(),
     audio: Vec::new(),
     debug: Vec::new(),
+    save: Vec::new(),
     accuracy: Accuracy::Cycle,
     rdp_threads: 0,
 };
@@ -145,6 +147,47 @@ pub extern "C" fn n64_set_rdp_threads(n: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn n64_rdp_worker(i: u32) {
     n64_rdp::worker_main(i)
+}
+
+/// Changes whenever the game writes to its save memory.
+#[no_mangle]
+pub extern "C" fn n64_save_generation() -> u32 {
+    global().machine.as_ref().map_or(0, |m| m.save_generation())
+}
+
+/// Copy the save memory (EEPROM + SRAM) into an internal buffer and return
+/// its length; read it at `n64_save_ptr`.
+#[no_mangle]
+pub extern "C" fn n64_save_fetch() -> usize {
+    let g = global();
+    g.save = g.machine.as_ref().map_or(Vec::new(), |m| m.save_data());
+    g.save.len()
+}
+
+#[no_mangle]
+pub extern "C" fn n64_save_ptr() -> *const u8 {
+    global().save.as_ptr()
+}
+
+/// Restore save memory fetched earlier with `n64_save_fetch`. Call right
+/// after `n64_load_rom`. Returns 0 on success.
+#[no_mangle]
+pub extern "C" fn n64_save_load(ptr: *const u8, len: usize) -> i32 {
+    if ptr.is_null() {
+        return -1;
+    }
+    // SAFETY: caller passes a valid buffer of `len` bytes (from n64_alloc).
+    let data = unsafe { std::slice::from_raw_parts(ptr, len) };
+    match global().machine.as_mut() {
+        Some(m) => {
+            if m.load_save(data) {
+                0
+            } else {
+                -1
+            }
+        }
+        None => -1,
+    }
 }
 
 #[no_mangle]

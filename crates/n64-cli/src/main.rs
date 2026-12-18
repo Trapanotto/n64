@@ -21,6 +21,8 @@ struct Args {
     quiet: bool,
     fast: bool,
     performance: bool,
+    /// Save memory file: loaded at start if present, written at the end.
+    save: Option<String>,
     /// Scripted controller-1 input: (first frame, buttons, frames held).
     presses: Vec<(u64, u16, u64)>,
     /// Write "frame cycles hash" for every frame to this file.
@@ -32,7 +34,7 @@ struct Args {
 }
 
 fn usage() -> &'static str {
-    "usage: n64-cli <rom> [--frames N] [--screenshot out.png] [--screenshot-every K] [--until-text STR] [--quiet] [--fast | --performance] [--press FRAME:BUTTONS[:HOLD]]... [--frame-hashes FILE] [--marks F1,F2,...] [--rdp-threads N]"
+    "usage: n64-cli <rom> [--frames N] [--screenshot out.png] [--screenshot-every K] [--until-text STR] [--quiet] [--fast | --performance] [--save FILE] [--press FRAME:BUTTONS[:HOLD]]... [--frame-hashes FILE] [--marks F1,F2,...] [--rdp-threads N]"
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -46,6 +48,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         quiet: false,
         fast: false,
         performance: false,
+        save: None,
         presses: Vec::new(),
         frame_hashes: None,
         marks: Vec::new(),
@@ -76,6 +79,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--quiet" => args.quiet = true,
             "--fast" => args.fast = true,
             "--performance" => args.performance = true,
+            "--save" => args.save = Some(value("--save")?),
             "--press" => {
                 let v = value("--press")?;
                 args.presses.push(parse_press(&v)?);
@@ -139,6 +143,14 @@ fn main() -> ExitCode {
         n64.set_accuracy(Accuracy::Fast);
     }
     n64.set_rdp_threads(args.rdp_threads);
+    if let Some(path) = &args.save {
+        if let Ok(data) = fs::read(path) {
+            if !n64.load_save(&data) {
+                eprintln!("n64-cli: {path} is not a save file of this emulator");
+                return ExitCode::from(2);
+            }
+        }
+    }
 
     let start = Instant::now();
     let mut accumulated: Vec<u8> = Vec::new();
@@ -205,6 +217,14 @@ fn main() -> ExitCode {
             eprintln!("n64-cli: {e}");
             return ExitCode::from(2);
         }
+    }
+
+    if let Some(path) = &args.save {
+        if let Err(e) = fs::write(path, n64.save_data()) {
+            eprintln!("n64-cli: cannot write {path}: {e}");
+            return ExitCode::from(2);
+        }
+        eprintln!("n64-cli: save generation {}", n64.save_generation());
     }
 
     let elapsed = start.elapsed().as_secs_f64();

@@ -23,6 +23,44 @@ impl Cic {
     }
 }
 
+/// Game IDs (header bytes 0x3C..0x3E) of cartridges with a 16 Kbit EEPROM;
+/// the size cannot be detected from the ROM itself.
+const EEPROM_16K_IDS: [&[u8; 2]; 23] = [
+    b"B7", // Banjo-Tooie
+    b"GT", // City Tour Grand Prix
+    b"FU", // Conker's Bad Fur Day
+    b"CW", // Cruis'n World
+    b"CZ", // Custom Robo V2
+    b"D6", // Densha de Go! 64
+    b"DO", // Donkey Kong 64
+    b"D2", // Doraemon 2
+    b"3D", // Doraemon 3
+    b"MX", // Excitebike 64
+    b"GC", // GT 64
+    b"IM", // Ide Yosuke no Mahjong Juku
+    b"NB", // Kobe Bryant in NBA Courtside
+    b"MV", // Mario Party 3
+    b"M8", // Mario Tennis
+    b"EV", // Neon Genesis Evangelion
+    b"PP", // Parlor! Pro 64
+    b"UB", // PD Ultraman Battle Collection 64
+    b"PD", // Perfect Dark
+    b"RZ", // Ridge Racer 64
+    b"R7", // Robot Poncots 64
+    b"EP", // Star Wars Episode I: Racer
+    b"YS", // Yoshi's Story
+];
+
+impl Cartridge {
+    /// True if this game shipped with a 16 Kbit EEPROM.
+    pub fn eeprom_16k(&self) -> bool {
+        match self.rom.get(0x3B..0x3E) {
+            Some(&[b'N', a, b]) => EEPROM_16K_IDS.iter().any(|id| **id == [a, b]),
+            _ => false,
+        }
+    }
+}
+
 pub struct Cartridge {
     /// Big-endian (.z64) image.
     pub rom: Vec<u8>,

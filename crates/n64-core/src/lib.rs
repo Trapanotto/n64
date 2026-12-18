@@ -79,7 +79,9 @@ impl N64 {
     /// execution starts in the cartridge's IPL3 without needing a PIF ROM.
     pub fn new(rom: Vec<u8>) -> Result<Self, String> {
         let cart = Cartridge::new(rom)?;
+        let eeprom_16k = cart.eeprom_16k();
         let mut sys = System::new(cart);
+        sys.si.eeprom_16k = eeprom_16k;
         let mut cpu = Cpu::new();
         boot::hle_boot(&mut cpu, &mut sys);
         Ok(Self { cpu, sys, rsp_phase: 0, accuracy: Accuracy::Cycle, irq: false })
@@ -350,9 +352,40 @@ impl N64 {
         }
     }
 
-    /// Contents of the emulated 4 Kbit EEPROM (512 bytes) for persistence.
+    /// Contents of the emulated EEPROM for persistence: 2048 bytes, of
+    /// which a 4 Kbit part uses the first 512.
     pub fn eeprom(&self) -> &[u8] {
         &self.sys.si.eeprom
+    }
+
+    /// The cartridge is treated as having a 16 Kbit EEPROM (else 4 Kbit).
+    pub fn eeprom_16k(&self) -> bool {
+        self.sys.si.eeprom_16k
+    }
+
+    /// Changes whenever the game writes to its save memory (EEPROM or SRAM).
+    pub fn save_generation(&self) -> u32 {
+        self.sys.si.eeprom_gen.wrapping_add(self.sys.sram_gen)
+    }
+
+    /// All battery-backed memory as one blob: EEPROM (2048 bytes) followed
+    /// by SRAM (32 KiB). Feed it back with [`N64::load_save`].
+    pub fn save_data(&self) -> Vec<u8> {
+        let mut v = self.sys.si.eeprom.clone();
+        v.extend_from_slice(&self.sys.sram);
+        v
+    }
+
+    /// Restore a blob from [`N64::save_data`]. Call right after creating the
+    /// machine. Returns false (and changes nothing) if the size is wrong.
+    pub fn load_save(&mut self, data: &[u8]) -> bool {
+        let n = self.sys.si.eeprom.len();
+        if data.len() != n + self.sys.sram.len() {
+            return false;
+        }
+        self.sys.si.eeprom.copy_from_slice(&data[..n]);
+        self.sys.sram.copy_from_slice(&data[n..]);
+        true
     }
 
     /// Restore EEPROM contents (extra bytes ignored, short input zero-padded).

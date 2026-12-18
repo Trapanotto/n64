@@ -211,6 +211,7 @@ impl System {
             for (i, &b) in src.iter().enumerate() {
                 self.sram[((cart as usize) + i) & 0x7FFF] = b;
             }
+            self.sram_gen = self.sram_gen.wrapping_add(1);
         } // TODO: FlashRAM writes
         if !to_rdram {
             let rounded = ((len + 1) & !1) as u32;

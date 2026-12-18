@@ -109,7 +109,10 @@ worker.onmessage = ({ data: msg }) => {
     case 'loaded':
       romName = pendingName;
       romNameEl.textContent = romName;
-      setMsg(`Läuft: ${romName}`);
+      setMsg(msg.save ? `Läuft: ${romName} (Spielstand geladen)` : `Läuft: ${romName}`);
+      break;
+    case 'saved':
+      setMsg(`Läuft: ${romName} (Spielstand gespeichert)`);
       break;
     case 'frame':
       drawFrame(msg);

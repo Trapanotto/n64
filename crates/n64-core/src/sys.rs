@@ -39,6 +39,8 @@ pub struct System {
     pub sp_ibist: u32,
     pub cart: Cartridge,
     pub sram: Vec<u8>,
+    /// Incremented on every SRAM write (for persisting saves).
+    pub sram_gen: u32,
     /// ISViewer 64 KiB window at 0x13FF_0000.
     pub isv: Vec<u8>,
     pub debug: Vec<u8>,
@@ -180,6 +182,7 @@ impl System {
             sp_ibist: 0,
             cart,
             sram: vec![0; 0x8000],
+            sram_gen: 0,
             isv: vec![0; 0x1_0000],
             debug: Vec::new(),
             lazy_rsp: false,
@@ -414,7 +417,10 @@ impl System {
             0x46 => self.pi_write(a, v),
             0x47 => self.ri[((a >> 2) & 7) as usize] = v,
             0x48 => self.si_write(a, v),
-            0x80..=0xFF => put32(&mut self.sram, (a & 0x7FFC) as usize, v),
+            0x80..=0xFF => {
+                put32(&mut self.sram, (a & 0x7FFC) as usize, v);
+                self.sram_gen = self.sram_gen.wrapping_add(1);
+            }
             0x100..=0x1FB => self.cart_write32(a, v),
             0x1FC => {
                 let o = a & 0xF_FFFF;

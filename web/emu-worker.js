@@ -1,6 +1,6 @@
 // Emulation worker: owns the wasm instance and paces the frame loop to 60 Hz.
 // Messages in:  load {rom}, reset, pause, resume, mode {mode}, input {port, buttons, stickX, stickY}
-// Messages out: ready {threads}, fatal, error {message}, loaded, frame {width, height, buffer},
+// Messages out: ready {threads}, fatal, error {message}, loaded {save}, saved, frame {width, height, buffer},
 //               audio {rate, buffer}, debug {text}, stats {fps, speed, width, height}
 //
 // When the page is cross-origin isolated (SharedArrayBuffer available), the
@@ -133,6 +133,89 @@ function utf8(ptr, len) {
   return new TextDecoder().decode(copyOut(ptr, len));
 }
 
+// ------------------------------------------------------------- saves ---
+// Battery-backed memory (EEPROM + SRAM) is kept in IndexedDB, one record
+// per game, keyed by the ROM header (check codes, title, game ID). It is
+// written a moment after the game last wrote to its save memory.
+const SAVE_DB = 'n64-saves';
+const SAVE_STORE = 'saves';
+const SAVE_DELAY_MS = 1000;
+let saveKey = '';
+let saveGen = 0;
+let saveDirtyAt = 0;
+
+function openSaves() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(SAVE_DB, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(SAVE_STORE);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function saveStore(mode, fn) {
+  const db = await openSaves();
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(SAVE_STORE, mode);
+      const req = fn(tx.objectStore(SAVE_STORE));
+      tx.oncomplete = () => resolve(req.result);
+      tx.onerror = tx.onabort = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+/** Key from the big-endian ROM header (the wasm side accepts other byte orders too). */
+function romKey(bytes) {
+  let b = bytes.subarray(0, 0x40);
+  const magic = (b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]) >>> 0;
+  if (magic === 0x37804012) b = b.map((_, i) => b[i ^ 1]);        // .v64
+  else if (magic === 0x40123780) b = b.map((_, i) => b[i ^ 3]);   // .n64
+  return Array.from(b.subarray(0x10, 0x40), (x) => x.toString(16).padStart(2, '0')).join('');
+}
+
+/** Restore the stored save of the loaded ROM, if any. */
+async function restoreSave() {
+  try {
+    const data = await saveStore('readonly', (s) => s.get(saveKey));
+    if (!(data instanceof Uint8Array)) return false;
+    const p = ex.n64_alloc(data.length);
+    new Uint8Array(memory.buffer, p, data.length).set(data);
+    const rc = ex.n64_save_load(p, data.length);
+    ex.n64_free(p, data.length);
+    return rc === 0;
+  } catch (err) {
+    console.warn('Spielstand konnte nicht gelesen werden:', err);
+    return false;
+  }
+}
+
+/** Write the save memory out once the game has stopped writing for a moment. */
+function maybePersist(now) {
+  const gen = ex.n64_save_generation();
+  if (gen !== saveGen) {
+    saveGen = gen;
+    saveDirtyAt = now;
+  }
+  if (!saveDirtyAt || now - saveDirtyAt < SAVE_DELAY_MS) return;
+  persist();
+}
+
+/** Write the save memory of the running game to the database now. */
+function persist() {
+  saveDirtyAt = 0;
+  // Fetch first: it (re)allocates the buffer n64_save_ptr points to.
+  const len = ex.n64_save_fetch();
+  const data = copyOut(ex.n64_save_ptr(), len);
+  const key = saveKey;
+  return saveStore('readwrite', (s) => s.put(data, key)).then(
+    () => post({ type: 'saved' }),
+    (err) => post({ type: 'error', message: `Spielstand konnte nicht gespeichert werden: ${err && err.message || err}` }),
+  );
+}
+
 function loadRom(bytes) {
   const p = ex.n64_alloc(bytes.length);
   new Uint8Array(memory.buffer, p, bytes.length).set(bytes);
@@ -152,17 +235,23 @@ function applyInput(port) {
   ex.n64_set_controller(port, i.buttons, i.sx, i.sy);
 }
 
-function start(bytes) {
+async function start(bytes) {
   stopLoop();
+  // A reset must not lose what the game wrote in the last moment.
+  if (loaded && (saveDirtyAt || ex.n64_save_generation() !== saveGen)) await persist();
   loaded = false;
   ex.n64_set_accuracy(mode);
   if (!loadRom(bytes)) return;
+  saveKey = romKey(bytes);
+  const restored = await restoreSave();
+  saveGen = ex.n64_save_generation();
+  saveDirtyAt = 0;
   loaded = true;
   frames = 0;
   statsT0 = performance.now();
   statsCycles0 = ex.n64_cycles();
   for (let p = 0; p < inputs.length; p++) applyInput(p);
-  post({ type: 'loaded' });
+  post({ type: 'loaded', save: restored });
   if (!paused) startLoop();
 }
 
@@ -240,20 +329,26 @@ function tick() {
   if (acc > FRAME_MS * MAX_CATCHUP) acc = FRAME_MS * MAX_CATCHUP;
 
   maybeStats(now);
+  maybePersist(now);
   timer = setTimeout(tick, 1);
 }
 
-self.onmessage = async (e) => {
-  await ready;
+// Messages are handled strictly one after another (loading a ROM waits for
+// the save database).
+let queue = ready;
+self.onmessage = (e) => {
+  queue = queue.then(() => handle(e.data)).catch((err) => console.error('emu-worker:', err));
+};
+
+async function handle(msg) {
   if (!ex) return;
-  const msg = e.data;
   switch (msg.type) {
     case 'load':
       romCopy = new Uint8Array(msg.rom);
-      start(romCopy);
+      await start(romCopy);
       break;
     case 'reset':
-      if (romCopy) start(romCopy);
+      if (romCopy) await start(romCopy);
       break;
     case 'pause':
       paused = true;

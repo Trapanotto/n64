@@ -20,15 +20,31 @@ pub struct Si {
     pub busy: bool,
     pub pif_ram: [u8; 64],
     pub ports: [Port; 4],
-    /// 4 Kbit EEPROM (512 bytes), in memory only.
+    /// EEPROM contents: 2048 bytes; a 4 Kbit part uses the first 512.
     pub eeprom: Vec<u8>,
+    /// The cartridge has a 16 Kbit EEPROM (otherwise 4 Kbit).
+    pub eeprom_16k: bool,
+    /// Incremented on every EEPROM write (for persisting saves).
+    pub eeprom_gen: u32,
 }
+
+/// EEPROM size in bytes of the largest (16 Kbit) part.
+pub const EEPROM_MAX: usize = 2048;
 
 impl Si {
     pub fn new() -> Self {
         let mut ports = [Port::default(); 4];
         ports[0].connected = true;
-        Self { dram_addr: 0, busy: false, pif_ram: [0; 64], ports, eeprom: vec![0; 512] }
+        Self { dram_addr: 0, busy: false, pif_ram: [0; 64], ports, eeprom: vec![0; EEPROM_MAX], eeprom_16k: false, eeprom_gen: 0 }
+    }
+
+    /// Addressable EEPROM bytes of the fitted part.
+    fn eeprom_len(&self) -> usize {
+        if self.eeprom_16k {
+            EEPROM_MAX
+        } else {
+            512
+        }
     }
 
     /// PIF control byte handling (byte 63 of PIF RAM). `joybus` selects whether
@@ -149,20 +165,22 @@ impl Si {
             }
             4 => match c {
                 0x00 | 0xFF => {
-                    out[..3].copy_from_slice(&[0x00, 0x80, 0x00]); // 4 Kbit EEPROM
+                    // Device type: 0x0080 = 4 Kbit, 0x00C0 = 16 Kbit EEPROM.
+                    out[..3].copy_from_slice(&[0x00, if self.eeprom_16k { 0xC0 } else { 0x80 }, 0x00]);
                     n = 3;
                 }
                 0x04 => {
                     let b = self.pif_ram[cmd + 1] as usize * 8;
-                    if b + 8 <= self.eeprom.len() {
+                    if b + 8 <= self.eeprom_len() {
                         out[..8].copy_from_slice(&self.eeprom[b..b + 8]);
                     }
                     n = 8;
                 }
                 0x05 => {
                     let b = self.pif_ram[cmd + 1] as usize * 8;
-                    if b + 8 <= self.eeprom.len() && cmd + 10 <= resp {
+                    if b + 8 <= self.eeprom_len() && cmd + 10 <= resp {
                         let (s, e) = (cmd + 2, cmd + 10);
+                        self.eeprom_gen = self.eeprom_gen.wrapping_add(1);
                         self.eeprom[b..b + 8].copy_from_slice(&self.pif_ram[s..e]);
                     }
                     out[0] = 0;
