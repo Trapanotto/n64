@@ -5,10 +5,10 @@ use crate::mem::op;
 use crate::{Cpu, ExDc};
 
 // Total latencies (in PClocks) of the multi-cycle integer ops.
-const MULT_CYCLES: u32 = 5;
-const DMULT_CYCLES: u32 = 8;
-const DIV_CYCLES: u32 = 37;
-const DDIV_CYCLES: u32 = 69;
+pub(crate) const MULT_CYCLES: u32 = 5;
+pub(crate) const DMULT_CYCLES: u32 = 8;
+pub(crate) const DIV_CYCLES: u32 = 37;
+pub(crate) const DDIV_CYCLES: u32 = 69;
 
 impl Cpu {
     /// Link address of JAL/JALR/BxxAL: the PC of the instruction following

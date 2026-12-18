@@ -13,7 +13,7 @@ use core::cmp::Ordering;
 use core::ops::{Add, Div, Mul, Neg, Sub};
 
 pub(crate) const FCR31_MASK: u32 = 0x0183_FFFF;
-const FCR0: u32 = 0x0A00;
+pub(crate) const FCR0: u32 = 0x0A00;
 
 const C_E: u32 = 1 << 17;
 const C_V: u32 = 1 << 16;
@@ -23,7 +23,7 @@ const C_U: u32 = 1 << 13;
 const C_I: u32 = 1 << 12;
 const CAUSE_MASK: u32 = 0x3F000;
 const FS_BIT: u32 = 1 << 24;
-const COND_BIT: u32 = 1 << 23;
+pub(crate) const COND_BIT: u32 = 1 << 23;
 
 /// Per-operation FP environment.
 pub(crate) struct Fx {
@@ -875,5 +875,170 @@ pub(crate) mod soft {
     }
     pub fn sqrt<F: Fp>(x: &mut Fx, a: F) -> F {
         f_sqrt(x, a)
+    }
+}
+
+/// Normal or zero (not subnormal, infinite or NaN).
+#[inline(always)]
+fn plain_s(a: f32) -> bool {
+    let e = a.to_bits() >> 23 & 0xFF;
+    e != 0xFF && (e != 0 || a.to_bits() << 1 == 0)
+}
+
+impl Cpu {
+    /// Common COP1 arithmetic in single (`fmt` S) and word (`fmt` W) format
+    /// whose outcome is easy to establish: round to nearest, ordinary
+    /// operands and result, no exception. Exactly the result of `cop1` for
+    /// those cases (cause / flag bits, COND, destination, stall). Returns
+    /// the instruction's cycle count, or 0 (nothing changed) if `cop1` must
+    /// run it. COP1 must be usable.
+    #[inline]
+    pub(crate) fn cop1_fast(&mut self, inst: u32) -> u32 {
+        let fcr = self.fcr31;
+        let funct = inst & 63;
+        let ft = ((inst >> 16) & 31) as usize;
+        let fs = ((inst >> 11) & 31) as usize;
+        let fd = ((inst >> 6) & 31) as usize;
+        // Commit a result with cause `inexact ? I : 0` (see `fpu_commit`).
+        macro_rules! commit {
+            ($inexact:expr) => {{
+                if $inexact {
+                    if fcr & 0x80 != 0 {
+                        // Inexact enabled: exception.
+                        return 0;
+                    }
+                    self.fcr31 = (fcr & !CAUSE_MASK) | C_I | (C_I >> 10);
+                } else {
+                    self.fcr31 = fcr & !CAUSE_MASK;
+                }
+            }};
+        }
+        if fcr & 3 != 0 {
+            return 0;
+        }
+        if (inst >> 21) & 31 == 20 {
+            // CVT.S.W / CVT.D.W
+            let i = self.fop_src(fs, false) as u32 as i32;
+            match funct {
+                32 => {
+                    let r = i as f32;
+                    commit!(r as f64 != i as f64);
+                    self.fop_dst(fd, r.to_bits() as u64);
+                }
+                33 => {
+                    commit!(false);
+                    self.fop_dst(fd, (i as f64).to_bits());
+                }
+                _ => return 0,
+            }
+            return 5;
+        }
+        let a = f32::from_bits(self.fop_src(fs, false) as u32);
+        match funct {
+            0..=3 => {
+                let b = f32::from_bits(self.fop_src(ft, true) as u32);
+                if !plain_s(a) || !plain_s(b) {
+                    return 0;
+                }
+                let (r, inexact, lat) = match funct {
+                    0 | 1 => {
+                        let b = if funct == 1 { -b } else { b };
+                        let s = a + b;
+                        if s == 0.0 {
+                            // (`f_add`: exact zero, sign by the operands.)
+                            let neg = a.is_sign_negative() && b.is_sign_negative();
+                            (if neg { -0.0 } else { 0.0 }, false, f32::LAT_ADD)
+                        } else {
+                            let bb = s - a;
+                            let err = (a - (s - bb)) + (b - bb);
+                            (s, err != 0.0, f32::LAT_ADD)
+                        }
+                    }
+                    2 => {
+                        if a == 0.0 || b == 0.0 {
+                            (a * b, false, f32::LAT_MUL)
+                        } else {
+                            // The product of two f32 is exact in f64.
+                            let p = a as f64 * b as f64;
+                            let r = p as f32;
+                            if r == 0.0 {
+                                return 0;
+                            }
+                            (r, r as f64 != p, f32::LAT_MUL)
+                        }
+                    }
+                    _ => {
+                        if b == 0.0 {
+                            return 0;
+                        }
+                        if a == 0.0 {
+                            (a / b, false, f32::LAT_DIV)
+                        } else {
+                            let r = a / b;
+                            if r == 0.0 {
+                                return 0;
+                            }
+                            // r·b is exact in f64: r is exact iff r·b == a.
+                            (r, r as f64 * b as f64 != a as f64, f32::LAT_DIV)
+                        }
+                    }
+                };
+                // Infinite, subnormal, or the smallest normal (tininess
+                // depends on the direction): leave it to `finish`.
+                if r != 0.0 && !(r.abs() > f32::MIN_POSITIVE && r.is_finite()) {
+                    return 0;
+                }
+                commit!(inexact);
+                self.fop_dst(fd, r.to_bits() as u64);
+                lat
+            }
+            5 | 7 => {
+                if a.is_subnormal() || a.is_nan() {
+                    return 0;
+                }
+                commit!(false);
+                let r = if funct == 5 { a.abs() } else { -a };
+                self.fop_dst(fd, r.to_bits() as u64);
+                1
+            }
+            6 => {
+                let v = self.fop_src(fs, false);
+                self.fop_dst(fd, v);
+                1
+            }
+            13 | 36 => {
+                // TRUNC.W.S / CVT.W.S (round to nearest).
+                if a.is_subnormal() || !a.is_finite() {
+                    return 0;
+                }
+                let w = a as f64;
+                let r = if funct == 13 { w.trunc() } else { w.round_ties_even() };
+                if !(-2_147_483_648.0..=2_147_483_647.0).contains(&r) {
+                    return 0;
+                }
+                commit!(r != w);
+                self.fop_dst(fd, r as i64 as u32 as u64);
+                5
+            }
+            33 => {
+                if a.is_subnormal() || a.is_nan() {
+                    return 0;
+                }
+                commit!(false);
+                self.fop_dst(fd, (a as f64).to_bits());
+                1
+            }
+            48..=63 => {
+                let b = f32::from_bits(self.fop_src(ft, true) as u32);
+                if a.is_nan() || b.is_nan() {
+                    return 0;
+                }
+                let c = (funct & 2 != 0 && a == b) || (funct & 4 != 0 && a < b);
+                let f = fcr & !CAUSE_MASK;
+                self.fcr31 = if c { f | COND_BIT } else { f & !COND_BIT };
+                1
+            }
+            _ => 0,
+        }
     }
 }

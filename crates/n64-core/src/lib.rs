@@ -189,7 +189,8 @@ impl N64 {
         while sys.now < limit {
             let qend = limit.min(sys.now + PERF_QUANTUM);
             while sys.now < qend {
-                sys.now += cpu.step_instr(sys) as u64;
+                // Advances `sys.now` (see `PerfBus for System`).
+                cpu.run_perf(sys, qend - sys.now);
                 if sys.mi.dirty {
                     break;
                 }

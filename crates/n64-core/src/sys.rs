@@ -504,6 +504,39 @@ fn pi_subword_addr(a: u32) -> u32 {
     }
 }
 
+/// `Accuracy::Performance`: the CPU passes time on lazily (see
+/// [`n64_cpu::Cpu::run_perf`]) and stops when MI needs servicing.
+impl n64_cpu::PerfBus for System {
+    #[inline(always)]
+    fn advance(&mut self, cycles: u64) {
+        self.now += cycles;
+    }
+    #[inline(always)]
+    fn yield_cpu(&self) -> bool {
+        self.mi.dirty
+    }
+    #[inline]
+    fn read_block<const N: usize>(&mut self, a: u32) -> [u8; N] {
+        if (a as usize) < RDRAM_SIZE {
+            return self.rdram.read(a as usize);
+        }
+        let mut b = [0u8; N];
+        for (i, w) in b.chunks_exact_mut(4).enumerate() {
+            w.copy_from_slice(&self.read_u32(a + 4 * i as u32).to_be_bytes());
+        }
+        b
+    }
+    #[inline]
+    fn write_block<const N: usize>(&mut self, a: u32, data: &[u8; N]) {
+        if (a as usize) < RDRAM_SIZE && !self.mi.init_mode {
+            return self.rdram.write(a as usize, *data);
+        }
+        for (i, w) in data.chunks_exact(4).enumerate() {
+            self.write_u32(a + 4 * i as u32, u32::from_be_bytes([w[0], w[1], w[2], w[3]]));
+        }
+    }
+}
+
 impl Bus for System {
     #[inline]
     fn read_u8(&mut self, a: u32) -> u8 {

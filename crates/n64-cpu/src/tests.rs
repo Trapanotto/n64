@@ -1201,3 +1201,45 @@ fn sb_sh_pass_full_register_to_bus() {
     assert_eq!(bus.stores, vec![(0x801, 0x1234_5678, 1), (0x802, 0x1234_5678, 2)]);
     assert_eq!(bus.inner.read_u32(0x800), 0x0078_5678);
 }
+
+// ------------------------------------------------------- run_perf benchmark
+
+impl crate::PerfBus for TestBus {
+    fn advance(&mut self, _cycles: u64) {}
+    fn yield_cpu(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+#[ignore]
+fn bench_run_perf() {
+    let prog = [
+        lui(8, 0x8000),
+        ori(8, 8, 0x2000),
+        lui(9, 0x7FFF),
+        lw(10, 0, 8),
+        addiu(10, 10, 1),
+        sw(10, 4, 8),
+        addu(11, 11, 10),
+        sll(12, 11, 2),
+        addiu(9, 9, -1),
+        bne(9, 0, -7),
+        NOP,
+    ];
+    for old in [true, false, true, false] {
+        let mut m = M::new(&prog);
+        m.cpu.enter_fast();
+        let t = std::time::Instant::now();
+        let mut n = 0u64;
+        while n < 200_000_000 {
+            if old {
+                n += m.cpu.step_instr(&mut m.bus) as u64;
+            } else {
+                n += m.cpu.run_perf(&mut m.bus, 10_000);
+            }
+        }
+        let dt = t.elapsed().as_secs_f64();
+        eprintln!("old={old}: {:.2} ns/cycle r11={:x}", dt * 1e9 / n as f64, m.r(11));
+    }
+}

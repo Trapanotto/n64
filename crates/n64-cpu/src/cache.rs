@@ -20,14 +20,14 @@ pub const DCACHE_FILL_PENALTY: u32 = 40;
 /// Additional PClocks when a dirty data-cache line must be written back.
 pub const DCACHE_WRITEBACK_PENALTY: u32 = 40;
 
-const VALID: u32 = 1;
-const DIRTY: u32 = 2;
+pub(crate) const VALID: u32 = 1;
+pub(crate) const DIRTY: u32 = 2;
 
 pub(crate) const ICACHE_WORDS: usize = 512 * 8;
 pub(crate) const DCACHE_BYTES: usize = 512 * 16;
 
 #[inline]
-fn tag_hit(line: u32, p: u32) -> bool {
+pub(crate) fn tag_hit(line: u32, p: u32) -> bool {
     line & VALID != 0 && line & !0xFFF == p & !0xFFF
 }
 
@@ -44,12 +44,14 @@ impl Cpu {
         self.idata[idx * 8 + ((paddr >> 2) & 7) as usize]
     }
 
-    fn icache_fill<B: Bus>(&mut self, bus: &mut B, idx: usize, paddr: u32) {
+    pub(crate) fn icache_fill<B: Bus>(&mut self, bus: &mut B, idx: usize, paddr: u32) {
         let base = paddr & !31;
         for i in 0..8 {
             self.idata[idx * 8 + i] = bus.read_u32(base + 4 * i as u32);
         }
         self.itag[idx] = (paddr & !0xFFF) | VALID;
+        self.dec[idx * 8..idx * 8 + 8].fill(crate::perf::Dec::UNDECODED);
+        self.pf_env = false;
     }
 
     /// Physical address of the line currently held in a D-cache slot.
