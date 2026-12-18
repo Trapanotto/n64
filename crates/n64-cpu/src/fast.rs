@@ -96,7 +96,7 @@ impl Cpu {
     }
 
     /// Instruction word at `va` if it is resident in the I-cache.
-    fn cached_word(&mut self, va: u64) -> Option<u32> {
+    pub(crate) fn cached_word(&mut self, va: u64) -> Option<u32> {
         if va & 3 != 0 {
             return None;
         }

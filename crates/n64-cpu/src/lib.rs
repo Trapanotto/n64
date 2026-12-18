@@ -33,11 +33,15 @@ mod exec;
 mod fast;
 mod fpu;
 mod mem;
+mod perf;
+#[cfg(test)]
+mod perf_tests;
 #[cfg(test)]
 mod tests;
 
 pub use cache::{DCACHE_FILL_PENALTY, DCACHE_WRITEBACK_PENALTY, ICACHE_FILL_PENALTY};
 pub use cop0::TlbEntry;
+pub use perf::PerfBus;
 
 /// CP0 register indices (for [`Cpu::cp0_reg`] / [`Cpu::set_cp0_reg`]).
 pub mod cp0 {
@@ -124,9 +128,9 @@ pub struct Cpu {
     pub(crate) itag: [u32; 512],
     pub(crate) dtag: [u32; 512],
     /// I-cache contents (512 lines × 8 words).
-    pub(crate) idata: Box<[u32]>,
+    pub(crate) idata: Box<[u32; cache::ICACHE_WORDS]>,
     /// D-cache contents (512 lines × 16 bytes, big-endian).
-    pub(crate) ddata: Box<[u8]>,
+    pub(crate) ddata: Box<[u8; cache::DCACHE_BYTES]>,
     /// Next fetch address (IC stage PC).
     pub(crate) pc: u64,
     pub(crate) icrf: IcRf,
@@ -148,6 +152,13 @@ pub struct Cpu {
     idle_flag: bool,
     pub(crate) irq_lines: u8,
     cycles: u64,
+    /// Predecoded I-cache words (see `perf.rs`), parallel to `idata`.
+    pub(crate) dec: Box<[perf::Dec; cache::ICACHE_WORDS]>,
+    /// `run_perf`: the conditions checked when its inner loop was entered
+    /// still hold (cleared by everything that may change them: exceptions,
+    /// Count reaching Compare, I-cache fills; COP0 / CACHE instructions
+    /// leave the inner loop anyway).
+    pub(crate) pf_env: bool,
 }
 
 impl Default for Cpu {
@@ -172,8 +183,8 @@ impl Cpu {
             tlb_last: [0; 2],
             itag: [0; 512],
             dtag: [0; 512],
-            idata: vec![0; cache::ICACHE_WORDS].into_boxed_slice(),
-            ddata: vec![0; cache::DCACHE_BYTES].into_boxed_slice(),
+            idata: vec![0; cache::ICACHE_WORDS].into_boxed_slice().try_into().unwrap(),
+            ddata: vec![0; cache::DCACHE_BYTES].into_boxed_slice().try_into().unwrap(),
             pc: 0,
             icrf: IcRf::default(),
             rfex: RfEx::default(),
@@ -187,6 +198,8 @@ impl Cpu {
             idle_flag: false,
             irq_lines: 0,
             cycles: 0,
+            dec: vec![perf::Dec::UNDECODED; cache::ICACHE_WORDS].into_boxed_slice().try_into().unwrap(),
+            pf_env: false,
         };
         cpu.reset();
         cpu
@@ -574,6 +587,7 @@ impl Cpu {
     #[cold]
     fn compare_hit(&mut self) {
         self.cp0[cp0::CAUSE] |= 0x8000;
+        self.pf_env = false;
         self.compare_at += 1 << 33;
     }
 

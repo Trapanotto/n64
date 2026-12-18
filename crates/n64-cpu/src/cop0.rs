@@ -296,6 +296,7 @@ impl Cpu {
         self.pc = base + off;
         self.rfex.valid = false;
         self.icrf.valid = false;
+        self.pf_env = false;
     }
 
     /// Exception with the general vector.
@@ -406,7 +407,7 @@ impl Cpu {
         self.cp0[ENTRYLO1] = e.lo1 | g;
     }
 
-    fn tlbw(&mut self, i: usize) {
+    pub(crate) fn tlbw(&mut self, i: usize) {
         self.tlb[i] = TlbEntry::make(self.cp0[PAGEMASK], self.cp0[ENTRYHI], self.cp0[ENTRYLO0], self.cp0[ENTRYLO1]);
     }
 
