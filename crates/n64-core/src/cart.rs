@@ -51,7 +51,37 @@ const EEPROM_16K_IDS: [&[u8; 2]; 23] = [
     b"YS", // Yoshi's Story
 ];
 
+/// Game IDs of cartridges that save to FlashRAM instead of SRAM.
+const FLASH_IDS: [&[u8; 2]; 18] = [
+    b"CC", // Command & Conquer
+    b"DA", // Derby Stallion 64
+    b"AF", // Doubutsu no Mori
+    b"JF", // Jet Force Gemini
+    b"KJ", // Ken Griffey Jr.'s Slugfest
+    b"ZS", // Zelda: Majora's Mask
+    b"M6", // Mega Man 64
+    b"CK", // NBA Courtside 2
+    b"MQ", // Paper Mario
+    b"PN", // Pokemon Puzzle League
+    b"PF", // Pokemon Snap
+    b"PO", // Pokemon Stadium
+    b"P2", // Pokemon Stadium 2 (Japan)
+    b"P3", // Pokemon Stadium 2
+    b"RH", // Rockman Dash
+    b"SQ", // StarCraft 64
+    b"T9", // Tigger's Honey Hunt
+    b"W4", // WWF No Mercy
+];
+
 impl Cartridge {
+    /// True if this game saves to FlashRAM.
+    pub fn has_flash(&self) -> bool {
+        match self.rom.get(0x3B..0x3E) {
+            Some(&[b'N' | b'C', a, b]) => FLASH_IDS.iter().any(|id| **id == [a, b]),
+            _ => false,
+        }
+    }
+
     /// True if this game shipped with a 16 Kbit EEPROM.
     pub fn eeprom_16k(&self) -> bool {
         match self.rom.get(0x3B..0x3E) {

@@ -24,8 +24,46 @@ pub struct Si {
     pub eeprom: Vec<u8>,
     /// The cartridge has a 16 Kbit EEPROM (otherwise 4 Kbit).
     pub eeprom_16k: bool,
-    /// Incremented on every EEPROM write (for persisting saves).
-    pub eeprom_gen: u32,
+    /// Controller Pak (32 KiB memory card) in controller 1.
+    pub pak: Vec<u8>,
+    /// Incremented on every EEPROM or Controller Pak write (for persisting
+    /// saves).
+    pub save_gen: u32,
+}
+
+/// Controller Pak size in bytes.
+pub const PAK_SIZE: usize = 0x8000;
+
+/// A freshly formatted, empty Controller Pak.
+pub fn formatted_pak() -> Vec<u8> {
+    let mut m = vec![0u8; PAK_SIZE];
+    // Label area.
+    m[0] = 0x81;
+    for i in 1..32 {
+        m[i] = i as u8;
+    }
+    // ID block: repaired, random, serial (16 bytes), device id / banks /
+    // version, checksum and inverted checksum; stored four times.
+    let mut id = [0u8; 32];
+    id[..4].fill(0xFF);
+    id[4..8].copy_from_slice(&[0x05, 0x1A, 0x5F, 0x13]);
+    id[16..26].fill(0xFF);
+    id[26] = 0x01; // one bank
+    id[27] = 0xFF;
+    let sum = id[..28].chunks_exact(2).fold(0u16, |s, w| s.wrapping_add(u16::from_be_bytes([w[0], w[1]])));
+    id[28..30].copy_from_slice(&sum.to_be_bytes());
+    id[30..32].copy_from_slice(&0xFFF2u16.wrapping_sub(sum).to_be_bytes());
+    for o in [0x20, 0x60, 0x80, 0xC0] {
+        m[o..o + 32].copy_from_slice(&id);
+    }
+    // Inode table and its backup: pages 5..127 free (3), checksum in byte 1.
+    for t in [0x100, 0x200] {
+        for p in 1..128 {
+            m[t + 2 * p + 1] = 3;
+        }
+        m[t + 1] = m[t + 10..t + 256].iter().fold(0u8, |s, &b| s.wrapping_add(b));
+    }
+    m
 }
 
 /// EEPROM size in bytes of the largest (16 Kbit) part.
@@ -35,7 +73,7 @@ impl Si {
     pub fn new() -> Self {
         let mut ports = [Port::default(); 4];
         ports[0].connected = true;
-        Self { dram_addr: 0, busy: false, pif_ram: [0; 64], ports, eeprom: vec![0; EEPROM_MAX], eeprom_16k: false, eeprom_gen: 0 }
+        Self { dram_addr: 0, busy: false, pif_ram: [0; 64], ports, eeprom: vec![0; EEPROM_MAX], eeprom_16k: false, pak: formatted_pak(), save_gen: 0 }
     }
 
     /// Addressable EEPROM bytes of the fitted part.
@@ -143,12 +181,41 @@ impl Si {
                 }
                 match c {
                     0x00 | 0xFF => {
-                        out[..3].copy_from_slice(&[0x05, 0x00, 0x02]); // standard pad, no pak
+                        // Standard pad; controller 1 has a Controller Pak.
+                        out[..3].copy_from_slice(&[0x05, 0x00, if chan == 0 { 0x01 } else { 0x02 }]);
                         n = 3;
                     }
                     0x01 => {
                         out[..4].copy_from_slice(&[(p.buttons >> 8) as u8, p.buttons as u8, p.x as u8, p.y as u8]);
                         n = 4;
+                    }
+                    0x02 if chan == 0 => {
+                        // Pak read: 32 bytes at the block address (the low 5
+                        // address bits are a checksum) plus the data CRC.
+                        // Above the memory (probe / rumble area): zeros.
+                        let a = (self.pif_ram[cmd + 1] as usize) << 8 | (self.pif_ram[(cmd + 2).min(62)] as usize & 0xE0);
+                        if a < PAK_SIZE {
+                            out[..32].copy_from_slice(&self.pak[a..a + 32]);
+                        }
+                        out[32] = crc8(&out[..32]);
+                        n = 33;
+                    }
+                    0x03 if chan == 0 => {
+                        let a = (self.pif_ram[cmd + 1] as usize) << 8 | (self.pif_ram[(cmd + 2).min(62)] as usize & 0xE0);
+                        let e = (cmd + 3 + 32).min(resp);
+                        let s = (cmd + 3).min(e);
+                        if a < PAK_SIZE && e - s == 32 {
+                            let mut d = [0u8; 32];
+                            d.copy_from_slice(&self.pif_ram[s..e]);
+                            // (Games rewrite unchanged data when they
+                            // check the pak; that is not a new save.)
+                            if self.pak[a..a + 32] != d {
+                                self.pak[a..a + 32].copy_from_slice(&d);
+                                self.save_gen = self.save_gen.wrapping_add(1);
+                            }
+                        }
+                        out[0] = crc8(&self.pif_ram[s..e]);
+                        n = 1;
                     }
                     0x02 => n = 33, // pak read: no pak, zeros (CRC of zeros is 0)
                     0x03 => {
@@ -180,7 +247,7 @@ impl Si {
                     let b = self.pif_ram[cmd + 1] as usize * 8;
                     if b + 8 <= self.eeprom_len() && cmd + 10 <= resp {
                         let (s, e) = (cmd + 2, cmd + 10);
-                        self.eeprom_gen = self.eeprom_gen.wrapping_add(1);
+                        self.save_gen = self.save_gen.wrapping_add(1);
                         self.eeprom[b..b + 8].copy_from_slice(&self.pif_ram[s..e]);
                     }
                     out[0] = 0;

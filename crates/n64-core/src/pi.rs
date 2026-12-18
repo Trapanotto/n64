@@ -9,6 +9,8 @@ pub struct Pi {
     pub rd_len: u32,
     pub wr_len: u32,
     pub busy: bool,
+    /// Cart address at which the current / last DMA started.
+    pub dma_base: u32,
     /// DOM1 LAT, PWD, PGS, RLS, then DOM2 LAT, PWD, PGS, RLS.
     pub dom: [u32; 8],
     /// Value of the last CPU write to the PI bus (cartridge space). It is
@@ -79,6 +81,7 @@ impl Pi {
             rd_len: 0,
             wr_len: 0,
             busy: false,
+            dma_base: 0,
             dom: [0; 8],
             latch: 0,
             latched: false,
@@ -185,6 +188,9 @@ impl System {
                     None => (crate::sys::open_bus(addr & !3) >> (24 - 8 * (addr & 3))) as u8,
                 }
             }
+            0x0800_0000..=0x0FFF_FFFF if self.has_flash => {
+                self.flash.dma_read(self.pi.dma_base, addr.wrapping_sub(self.pi.dma_base))
+            }
             0x0800_0000..=0x0FFF_FFFF => self.sram[(addr & 0x7FFF) as usize],
             _ => 0,
         }
@@ -203,16 +209,21 @@ impl System {
         let len = if to_rdram { self.pi.wr_len } else { self.pi.rd_len } as usize + 1;
         let dram = self.pi.dram_addr as usize;
         let cart = self.pi.cart_addr;
+        self.pi.dma_base = cart;
         if to_rdram {
             self.pi_dma_to_rdram(len);
         } else if (0x0800_0000..0x1000_0000).contains(&cart) {
             let n = len.min(self.rdram.len().saturating_sub(dram));
             let src = self.rdram.slice(dram.min(self.rdram.len()), n);
+            if self.has_flash {
+                self.flash.dma_write(src);
+            } else {
             for (i, &b) in src.iter().enumerate() {
                 self.sram[((cart as usize) + i) & 0x7FFF] = b;
             }
             self.sram_gen = self.sram_gen.wrapping_add(1);
-        } // TODO: FlashRAM writes
+            }
+        }
         if !to_rdram {
             let rounded = ((len + 1) & !1) as u32;
             self.pi.dram_addr = (self.pi.dram_addr + ((rounded + 7) & !7)) & 0xFF_FFFE;

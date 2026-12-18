@@ -9,6 +9,7 @@
 mod ai;
 mod boot;
 mod cart;
+mod flash;
 mod mi;
 mod pi;
 mod si;
@@ -80,7 +81,9 @@ impl N64 {
     pub fn new(rom: Vec<u8>) -> Result<Self, String> {
         let cart = Cartridge::new(rom)?;
         let eeprom_16k = cart.eeprom_16k();
+        let has_flash = cart.has_flash();
         let mut sys = System::new(cart);
+        sys.has_flash = has_flash;
         sys.si.eeprom_16k = eeprom_16k;
         let mut cpu = Cpu::new();
         boot::hle_boot(&mut cpu, &mut sys);
@@ -363,28 +366,42 @@ impl N64 {
         self.sys.si.eeprom_16k
     }
 
-    /// Changes whenever the game writes to its save memory (EEPROM or SRAM).
-    pub fn save_generation(&self) -> u32 {
-        self.sys.si.eeprom_gen.wrapping_add(self.sys.sram_gen)
+    /// The cartridge is treated as saving to FlashRAM (else SRAM).
+    pub fn has_flash(&self) -> bool {
+        self.sys.has_flash
     }
 
-    /// All battery-backed memory as one blob: EEPROM (2048 bytes) followed
-    /// by SRAM (32 KiB). Feed it back with [`N64::load_save`].
+    /// Changes whenever the game writes to its save memory (EEPROM, SRAM,
+    /// FlashRAM or Controller Pak).
+    pub fn save_generation(&self) -> u32 {
+        self.sys.si.save_gen.wrapping_add(self.sys.sram_gen).wrapping_add(self.sys.flash.gen)
+    }
+
+    /// All save memory as one blob: EEPROM (2048 bytes), SRAM (32 KiB),
+    /// FlashRAM (128 KiB), Controller Pak (32 KiB). Feed it back with
+    /// [`N64::load_save`].
     pub fn save_data(&self) -> Vec<u8> {
-        let mut v = self.sys.si.eeprom.clone();
-        v.extend_from_slice(&self.sys.sram);
-        v
+        let s = &self.sys;
+        [&s.si.eeprom[..], &s.sram, &s.flash.mem, &s.si.pak].concat()
     }
 
     /// Restore a blob from [`N64::save_data`]. Call right after creating the
-    /// machine. Returns false (and changes nothing) if the size is wrong.
+    /// machine. Blobs of earlier versions (EEPROM and SRAM only) are
+    /// accepted too. Returns false (and changes nothing) if the size is wrong.
     pub fn load_save(&mut self, data: &[u8]) -> bool {
-        let n = self.sys.si.eeprom.len();
-        if data.len() != n + self.sys.sram.len() {
+        let s = &mut self.sys;
+        let (e, r) = (s.si.eeprom.len(), s.sram.len());
+        let full = e + r + s.flash.mem.len() + s.si.pak.len();
+        if data.len() != e + r && data.len() != full {
             return false;
         }
-        self.sys.si.eeprom.copy_from_slice(&data[..n]);
-        self.sys.sram.copy_from_slice(&data[n..]);
+        s.si.eeprom.copy_from_slice(&data[..e]);
+        s.sram.copy_from_slice(&data[e..e + r]);
+        if data.len() == full {
+            let f = e + r + s.flash.mem.len();
+            s.flash.mem.copy_from_slice(&data[e + r..f]);
+            s.si.pak.copy_from_slice(&data[f..]);
+        }
         true
     }
 

@@ -41,6 +41,9 @@ pub struct System {
     pub sram: Vec<u8>,
     /// Incremented on every SRAM write (for persisting saves).
     pub sram_gen: u32,
+    /// FlashRAM, used instead of SRAM if `has_flash`.
+    pub flash: crate::flash::Flash,
+    pub has_flash: bool,
     /// ISViewer 64 KiB window at 0x13FF_0000.
     pub isv: Vec<u8>,
     pub debug: Vec<u8>,
@@ -183,6 +186,8 @@ impl System {
             cart,
             sram: vec![0; 0x8000],
             sram_gen: 0,
+            flash: crate::flash::Flash::new(),
+            has_flash: false,
             isv: vec![0; 0x1_0000],
             debug: Vec::new(),
             lazy_rsp: false,
@@ -347,6 +352,7 @@ impl System {
             0x46 => self.pi_read(a),
             0x47 => self.ri[((a >> 2) & 7) as usize],
             0x48 => self.si_read(a),
+            0x80..=0xFF if self.has_flash => self.flash.read_status(),
             0x80..=0xFF => be32(&self.sram, (a & 0x7FFC) as usize),
             0x100..=0x1FB => self.cart_read32(a),
             0x1FC => {
@@ -417,6 +423,13 @@ impl System {
             0x46 => self.pi_write(a, v),
             0x47 => self.ri[((a >> 2) & 7) as usize] = v,
             0x48 => self.si_write(a, v),
+            0x80..=0xFF if self.has_flash => {
+                if a & 0x0FFF_0000 == 0x0801_0000 {
+                    self.flash.command(v);
+                } else {
+                    self.flash.clear_status();
+                }
+            }
             0x80..=0xFF => {
                 put32(&mut self.sram, (a & 0x7FFC) as usize, v);
                 self.sram_gen = self.sram_gen.wrapping_add(1);

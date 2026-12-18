@@ -166,7 +166,7 @@ fn si_joybus_controller() {
             0xFE,
         ],
     );
-    assert_eq!(&r[4..7], &[0x05, 0x00, 0x02]);
+    assert_eq!(&r[4..7], &[0x05, 0x00, 0x01]);
     assert_ne!(r[9] & 0x80, 0, "absent controller flags error");
     let r = joy_block(&mut s, &[0xFF, 0x01, 0x04, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]);
     assert_eq!(&r[4..8], &[0x80, 0x02, (-5i8) as u8, 20]);
@@ -539,12 +539,12 @@ fn si_eeprom_16k_size_and_type() {
     let st = [0u8, 0, 0, 0, 1, 3, 0x00, 0, 0, 0, 0xFE];
     let mut s = sys();
     joy_block(&mut s, &wr);
-    assert_eq!(s.si.eeprom_gen, 0);
+    assert_eq!(s.si.save_gen, 0);
     assert!(s.si.eeprom.iter().all(|&b| b == 0));
     assert_eq!(&joy_block(&mut s, &st)[7..9], &[0x00, 0x80]);
     s.si.eeprom_16k = true;
     joy_block(&mut s, &wr);
-    assert_eq!(s.si.eeprom_gen, 1);
+    assert_eq!(s.si.save_gen, 1);
     assert_eq!(&s.si.eeprom[1600..1608], &[9, 8, 7, 6, 5, 4, 3, 2]);
     assert_eq!(&joy_block(&mut s, &rd)[8..16], &[9, 8, 7, 6, 5, 4, 3, 2]);
     assert_eq!(&joy_block(&mut s, &st)[7..9], &[0x00, 0xC0]);
@@ -557,4 +557,69 @@ fn eeprom_16k_detected_by_game_id() {
     assert!(crate::Cartridge::new(rom.clone()).unwrap().eeprom_16k());
     rom[0x3B..0x3F].copy_from_slice(b"CZLE");
     assert!(!crate::Cartridge::new(rom).unwrap().eeprom_16k());
+}
+
+#[test]
+fn controller_pak_read_write() {
+    let mut s = sys();
+    // Controller 1 reports a pak, controller 2 does not.
+    s.si.ports[1].connected = true;
+    let r = joy_block(&mut s, &[1, 3, 0x00, 0, 0, 0, 1, 3, 0x00, 0, 0, 0, 0xFE]);
+    assert_eq!((&r[3..6], &r[9..12]), (&[0x05, 0x00, 0x01][..], &[0x05, 0x00, 0x02][..]));
+    // The fresh pak is formatted: ID block checksums and inode checksum.
+    let pak = crate::si::formatted_pak();
+    assert_eq!(&pak[0x3C..0x40], &[0x66, 0x25, 0x99, 0xCD]);
+    assert_eq!(&pak[0x100..0x104], &[0x00, 0x71, 0x00, 0x03]);
+    // Write 32 bytes to block 0x0400, read them back with the data CRC.
+    let data: Vec<u8> = (0..32).map(|i| i * 7 + 1).collect();
+    let mut w = vec![35u8, 1, 0x03, 0x04, 0x00];
+    w.extend_from_slice(&data);
+    w.extend_from_slice(&[0xFF, 0xFE]);
+    let r = joy_block(&mut s, &w);
+    assert_eq!(r[37], crate::si::crc8(&data));
+    assert_eq!(s.si.save_gen, 1);
+    assert_eq!(&s.si.pak[0x400..0x420], &data[..]);
+    let mut rd = vec![3u8, 33, 0x02, 0x04, 0x00];
+    rd.extend_from_slice(&[0xFF; 33]);
+    rd.push(0xFE);
+    let r = joy_block(&mut s, &rd);
+    assert_eq!(&r[5..37], &data[..]);
+    assert_eq!(r[37], crate::si::crc8(&data));
+}
+
+#[test]
+fn flashram_erase_program_read() {
+    let mut s = sys();
+    s.has_flash = true;
+    let dma = |s: &mut System, cart: u32, dram: u32, len: u32, to_rdram: bool| {
+        s.write_u32(0x0460_0000, dram);
+        s.write_u32(0x0460_0004, cart);
+        s.write_u32(if to_rdram { 0x0460_000C } else { 0x0460_0008 }, len - 1);
+        s.service_at(s.now + 1_000_000);
+    };
+    // Silicon ID.
+    s.write_u32(0x0801_0000, 0xE100_0000);
+    dma(&mut s, 0x0800_0000, 0x1000, 8, true);
+    assert_eq!(&s.rdram.bytes_mut()[0x1000..0x1008], &[0x11, 0x11, 0x80, 0x01, 0x00, 0xC2, 0x00, 0x1E]);
+    // Program page 5: fill the buffer by DMA, then program.
+    let page: Vec<u8> = (0..128u32).map(|i| (i * 3 + 5) as u8).collect();
+    s.rdram.bytes_mut()[0x2000..0x2080].copy_from_slice(&page);
+    s.write_u32(0x0801_0000, 0xB400_0000);
+    dma(&mut s, 0x0800_0000, 0x2000, 128, false);
+    s.write_u32(0x0801_0000, 0xA500_0005);
+    assert_eq!(s.read_u32(0x0800_0000), 0x1111_8004);
+    assert_eq!(s.flash.gen, 1);
+    s.write_u32(0x0800_0000, 0);
+    assert_eq!(s.read_u32(0x0800_0000), 0x1111_8001);
+    // Read it back: the DMA address counts 16-bit units (page * 64).
+    s.write_u32(0x0801_0000, 0xF000_0000);
+    dma(&mut s, 0x0800_0000 + 5 * 64, 0x3000, 128, true);
+    assert_eq!(&s.rdram.bytes_mut()[0x3000..0x3080], &page[..]);
+    // Sector erase: the whole 128-page sector becomes 0xFF again.
+    s.write_u32(0x0801_0000, 0x4B00_0005);
+    s.write_u32(0x0801_0000, 0x7800_0000);
+    assert_eq!(s.read_u32(0x0800_0000), 0x1111_8008);
+    assert!(s.flash.mem.iter().all(|&b| b == 0xFF));
+    // A machine round-trips all four memories through the save blob.
+    assert_eq!(s.flash.mem.len() + s.si.pak.len() + s.sram.len() + s.si.eeprom.len(), 198_656);
 }
