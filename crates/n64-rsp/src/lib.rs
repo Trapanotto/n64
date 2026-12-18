@@ -37,10 +37,13 @@
 //! semantics as repeated [`Rsp::cycle`] calls. The vector unit's multiply
 //! family runs on 8 x 16-bit SIMD lanes (`simd.rs`).
 
+mod perf;
 mod seq;
 mod simd;
 pub mod tables;
 pub mod vu;
+#[cfg(test)]
+mod vu_ref;
 
 pub use vu::{VReg, Vu};
 
@@ -69,6 +72,13 @@ pub trait RspHost {
     /// is not halted (lets a host keep per-cycle time for `dpc_*`).
     #[inline(always)]
     fn tick(&mut self) {}
+    /// `n` calls of [`RspHost::tick`] (used by [`Rsp::run_perf`]).
+    #[inline(always)]
+    fn tick_n(&mut self, n: u32) {
+        for _ in 0..n {
+            self.tick();
+        }
+    }
     /// Polled by [`Rsp::run`] after every cycle in which the RSP was not
     /// halted; returning true ends the batch after that cycle.
     #[inline(always)]
@@ -183,6 +193,13 @@ pub struct Rsp {
     dec: Box<[Dec; 1024]>,
     /// IMEM may have changed through `mem_mut`: rebuild `dec` before running.
     dec_dirty: bool,
+    /// [`Rsp::run_perf`] state: predecoded operations and timing masks per
+    /// IMEM word, basic block per start word, and cycles run ahead of the
+    /// batches (see `perf.rs`).
+    pops: Box<[perf::POp; 1024]>,
+    ptim: Box<[perf::Tim; 1024]>,
+    pblk: Box<[perf::Blk; 1024]>,
+    debt: u32,
 }
 
 impl Default for Rsp {
@@ -217,6 +234,10 @@ impl Rsp {
             cycles: 0,
             dec: Box::new([Dec::default(); 1024]),
             dec_dirty: false,
+            pops: Box::new([perf::POp::default(); 1024]),
+            ptim: Box::new([perf::Tim::default(); 1024]),
+            pblk: Box::new([perf::Blk::default(); 1024]),
+            debt: 0,
         }
     }
 
@@ -426,6 +447,7 @@ impl Rsp {
     #[inline]
     fn redecode(&mut self, word: usize) {
         self.dec[word & 0x3FF] = LAZY;
+        self.perf_invalidate(word & 0x3FF, 1);
     }
 
     /// Decode IMEM word `word` now.
@@ -441,6 +463,7 @@ impl Rsp {
     #[cold]
     fn redecode_all(&mut self) {
         self.dec.fill(LAZY);
+        self.perf_invalidate(0, 0x400);
         self.dec_dirty = false;
     }
 
@@ -617,9 +640,11 @@ impl Rsp {
         d.dram_addr = (da + d.skip) & 0xFF_FFF8;
         if to_imem {
             let w0 = (ma0 >> 2) as usize;
-            for k in 0..(bytes / 4) as usize {
-                self.redecode(w0 + k);
+            let n = (bytes / 4) as usize;
+            for k in 0..n {
+                self.dec[(w0 + k) & 0x3FF] = LAZY;
             }
+            self.perf_invalidate(w0, n);
         }
     }
 

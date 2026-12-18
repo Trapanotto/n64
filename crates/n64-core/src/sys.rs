@@ -98,6 +98,23 @@ impl<const TIMED: bool> RspHost for Host<'_, TIMED> {
         }
     }
     #[inline(always)]
+    fn tick_n(&mut self, mut n: u32) {
+        if TIMED && n != 0 {
+            // Same as `n` ticks: from phase 2 one +1 step leads to phase 1;
+            // from phase 0/1 the steps alternate +2/+1 or +1/+2.
+            if self.phase == 2 {
+                self.now += 1;
+                self.phase = 1;
+                n -= 1;
+            }
+            self.now += 3 * (n / 2) as u64;
+            if n & 1 != 0 {
+                self.now += 2 - self.phase as u64;
+                self.phase ^= 1;
+            }
+        }
+    }
+    #[inline(always)]
     fn stop(&self) -> bool {
         TIMED && self.mi.dirty
     }
@@ -224,7 +241,11 @@ impl System {
     pub fn rsp_run_timed(&mut self, n: u32, now: u64, phase: u32) -> (u64, u32) {
         let mut host: Host<'_, true> =
             Host { rdram: &mut self.rdram, rdp: &mut self.rdp, mi: &mut self.mi, now, phase };
-        self.rsp.run(&mut host, n);
+        if self.lazy_rsp {
+            self.rsp.run_perf(&mut host, n);
+        } else {
+            self.rsp.run(&mut host, n);
+        }
         (host.now, host.phase)
     }
 
