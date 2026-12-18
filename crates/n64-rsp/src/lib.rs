@@ -140,11 +140,6 @@ struct DmaRegs {
     skip: u32,
     /// true = WR_LEN (SP mem → RDRAM).
     write: bool,
-    /// (Pending registers only) MEM_ADDR / DRAM_ADDR were written since
-    /// the current transfer started, so they must not be replaced by the
-    /// current transfer's continuation address when it completes.
-    mem_set: bool,
-    dram_set: bool,
 }
 
 impl DmaRegs {
@@ -355,8 +350,14 @@ impl Rsp {
     /// MEM_ADDR, DRAM_ADDR, RD_LEN, WR_LEN, STATUS, DMA_FULL, DMA_BUSY, SEMAPHORE).
     pub fn read_reg<H: RspHost + ?Sized>(&mut self, reg: usize, _host: &mut H) -> u32 {
         match reg & 7 {
-            0 => self.dma_cur.mem_addr,
-            1 => self.dma_cur.dram_addr,
+            // While a row is being transferred the addresses count along
+            // with it (krom's RSP DCT/YUV demo polls MEM_ADDR to wait for
+            // the first half of a 4 KiB transfer).
+            0 => {
+                let a = self.dma_cur.mem_addr;
+                (a & 0x1000) | (a.wrapping_add(self.dma_row_progress()) & 0xFFF)
+            }
+            1 => self.dma_cur.dram_addr.wrapping_add(self.dma_row_progress()) & 0xFF_FFFF,
             2 | 3 => self.dma_cur.len_reg(),
             4 => self.status(),
             5 => self.dma_full as u32,
@@ -373,18 +374,12 @@ impl Rsp {
     pub fn write_reg<H: RspHost + ?Sized>(&mut self, reg: usize, value: u32, host: &mut H) {
         match reg & 7 {
             0 => {
+                // Written addresses only become readable when a transfer
+                // starts with them (krom's DMAAlignment-SP tests).
                 self.dma_pend.mem_addr = value & 0x1FF8;
-                self.dma_pend.mem_set = true;
-                if !self.dma_busy {
-                    self.dma_cur.mem_addr = self.dma_pend.mem_addr;
-                }
             }
             1 => {
                 self.dma_pend.dram_addr = value & 0xFF_FFF8;
-                self.dma_pend.dram_set = true;
-                if !self.dma_busy {
-                    self.dma_cur.dram_addr = self.dma_pend.dram_addr;
-                }
             }
             2 | 3 => {
                 self.dma_pend.len = value & 0xFFF;
@@ -393,7 +388,7 @@ impl Rsp {
                 self.dma_pend.write = reg & 7 == 3;
                 // A write while a request is already queued overwrites it.
                 self.dma_full = true;
-                self.dma_try_start();
+                self.dma_try_start(host);
             }
             4 => self.write_status(value, host),
             5 | 6 => {}
@@ -545,16 +540,37 @@ impl Rsp {
 
     // ------------------------------------------------------- DMA
 
-    fn dma_try_start(&mut self) {
+    fn dma_try_start<H: RspHost + ?Sized>(&mut self, host: &mut H) {
         if self.dma_busy || !self.dma_full {
             return;
         }
         self.dma_cur = self.dma_pend;
         self.dma_busy = true;
-        self.dma_pend.mem_set = false;
-        self.dma_pend.dram_set = false;
         self.dma_full = false;
         self.dma_timer = Self::dma_row_cycles(self.dma_cur.len);
+        self.dma_copy(host);
+    }
+
+    /// Bytes of the current row that have been transferred so far. The row
+    /// itself is copied in one piece when its time is up; this only serves
+    /// the address registers.
+    fn dma_row_progress(&self) -> u32 {
+        if !self.dma_busy {
+            return 0;
+        }
+        let bytes = (self.dma_cur.len | 7) + 1;
+        let elapsed = Self::dma_row_cycles(self.dma_cur.len).saturating_sub(self.dma_timer);
+        (elapsed.saturating_sub(DMA_ROW_OVERHEAD) * 8).min(bytes - 8)
+    }
+
+    /// The current row's time is up: advance the addresses past it.
+    fn dma_row_end(&mut self) {
+        let d = &mut self.dma_cur;
+        let bytes = (d.len | 7) + 1;
+        d.mem_addr = (d.mem_addr & 0x1000) | ((d.mem_addr & 0xFF8) + bytes) & 0xFFF;
+        // The skip lies between rows; nothing is added after the last one.
+        let skip = if d.count != 0 { d.skip } else { 0 };
+        d.dram_addr = ((d.dram_addr & 0xFF_FFF8) + bytes + skip) & 0xFF_FFF8;
     }
 
     #[inline]
@@ -568,29 +584,27 @@ impl Rsp {
         if self.dma_timer != 0 {
             return;
         }
-        self.dma_row(host);
+        self.dma_row_end();
         if self.dma_cur.count == 0 {
             self.dma_cur.len = 0xFF8;
             self.dma_busy = false;
-            // Addresses keep counting: a later request without new address
-            // writes continues where this one stopped. Addresses written
-            // while this transfer was running belong to the next request
-            // and are kept.
-            if !self.dma_pend.mem_set {
-                self.dma_pend.mem_addr = self.dma_cur.mem_addr;
-            }
-            if !self.dma_pend.dram_set {
-                self.dma_pend.dram_addr = self.dma_cur.dram_addr;
-            }
-            self.dma_try_start();
+            // The readable addresses keep their end values, but a later
+            // request without new address writes starts again from the
+            // addresses that were last written.
+            self.dma_try_start(host);
         } else {
             self.dma_cur.count -= 1;
             self.dma_timer = Self::dma_row_cycles(self.dma_cur.len);
+            self.dma_copy(host);
         }
     }
 
-    /// Transfer one row of the current DMA.
-    fn dma_row<H: RspHost + ?Sized>(&mut self, host: &mut H) {
+    /// Copy the data of the row that starts now. On hardware the bytes
+    /// arrive one after another while the row's time passes; here they are
+    /// all there at its start, so a program that uses the first part of a
+    /// transfer while the rest is still coming (krom's RSP DCT/YUV demo)
+    /// finds it. The addresses advance in `dma_row_end`.
+    fn dma_copy<H: RspHost + ?Sized>(&mut self, host: &mut H) {
         let d = &mut self.dma_cur;
         let bytes = (d.len | 7) + 1;
         let bank = (d.mem_addr & 0x1000) as usize;
@@ -615,8 +629,6 @@ impl Rsp {
                     mem[m..m + 8].copy_from_slice(&src[8 * k..8 * k + 8]);
                 }
             }
-            ma = (ma + bytes) & 0xFFF;
-            da = (da + bytes) & 0xFF_FFFF;
         } else {
             for _ in 0..bytes / 8 {
                 let m = bank + ma as usize;
@@ -636,8 +648,6 @@ impl Rsp {
         }
         let ma0 = d.mem_addr & 0xFF8;
         let to_imem = bank != 0 && !d.write;
-        d.mem_addr = (bank as u32) | ma;
-        d.dram_addr = (da + d.skip) & 0xFF_FFF8;
         if to_imem {
             let w0 = (ma0 >> 2) as usize;
             let n = (bytes / 4) as usize;

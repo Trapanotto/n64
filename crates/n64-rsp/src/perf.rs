@@ -486,8 +486,11 @@ impl Rsp {
                 (b.cost as u32, b.lm, b.lm2)
             };
             let branch = (b.flags & F_BRANCH != 0) as u32;
-            if self.dma_busy && self.dma_timer <= cost + branch {
-                // An SP DMA row completes inside: run exactly up to it.
+            let _ = branch;
+            if self.dma_busy {
+                // While an SP DMA row is in flight the address registers
+                // count with every cycle, so run exactly up to its end
+                // (rows are short: at most 516 cycles).
                 let k = self.dma_timer.min(left);
                 if self.step_exact(host, k) {
                     return;

@@ -240,13 +240,14 @@ fn main() -> ExitCode {
 
     let cpu = n64.cpu();
     eprintln!(
-        "n64-cli: pc={:016X} status={:08X} cause={:08X} epc={:016X} badvaddr={:016X} ra={:016X}",
+        "n64-cli: pc={:016X} status={:08X} cause={:08X} epc={:016X} badvaddr={:016X} ra={:016X} r30={:016X}",
         cpu.pc(),
         cpu.cp0_reg(12) as u32,
         cpu.cp0_reg(13) as u32,
         cpu.cp0_reg(14),
         cpu.cp0_reg(8),
-        cpu.gpr(31)
+        cpu.gpr(31),
+        cpu.gpr(30)
     );
 
     let text = String::from_utf8_lossy(&accumulated);

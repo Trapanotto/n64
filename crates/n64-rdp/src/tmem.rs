@@ -60,22 +60,28 @@ pub(crate) fn tile_coord(
     mirror: bool,
     copy: bool,
 ) -> (i32, i32, i32) {
-    let mut v = v;
+    // The coordinate is a signed 16-bit value before and after the shift.
+    let mut v = v as i16 as i32;
     if shift < 11 {
         v >>= shift;
     } else {
-        v = v.wrapping_shl(16 - shift as u32);
+        v = v.wrapping_shl(16 - shift as u32) as i16 as i32;
     }
+    // "At or past the high edge" is decided on the shifted coordinate, before
+    // the tile origin is subtracted, and wins over the negative test. The
+    // clamp value is the 10-bit difference of the edges, so a tile whose
+    // high edge lies below its low edge clamps to a large value that the
+    // mask then wraps (krom's TexturesMaskShiftMirror "flipped" cases).
+    let at_max = (v >> 3) >= hi as i32;
     v = v.wrapping_sub((lo as i32) << 3);
     let mut i = v >> 5;
     let mut f = v & 31;
     if !copy && (clamp_en || mask == 0) {
-        let max = ((hi as i32) - (lo as i32)) << 3;
-        if v < 0 || max < 0 {
-            i = 0;
+        if at_max {
+            i = ((hi as i32 >> 2) - (lo as i32 >> 2)) & 0x3FF;
             f = 0;
-        } else if v > max {
-            i = max >> 5;
+        } else if v < 0 {
+            i = 0;
             f = 0;
         }
     }

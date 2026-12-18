@@ -441,8 +441,9 @@ fn dma_read_len_count_skip() {
     }
     rsp.write_reg(0, 0x0004, &mut h); // masked to 0x000
     rsp.write_reg(1, 0x1003, &mut h); // masked to 0x1000
+    // Written addresses are not readable until a transfer starts with them.
     assert_eq!(rsp.read_reg(0, &mut h), 0);
-    assert_eq!(rsp.read_reg(1, &mut h), 0x1000);
+    assert_eq!(rsp.read_reg(1, &mut h), 0);
     // 16 bytes (len 0xF -> rounds to 16), 2 rows, skip 0x10
     rsp.write_reg(2, 0x010 << 20 | 1 << 12 | 0x00F, &mut h);
     assert!(rsp.dma_busy());
@@ -454,7 +455,8 @@ fn dma_read_len_count_skip() {
     assert_eq!(&rsp.mem()[16..32], &h.rdram[0x1020..0x1030]);
     assert_eq!(rsp.mem()[32], 0);
     assert_eq!(rsp.read_reg(0, &mut h), 0x020);
-    assert_eq!(rsp.read_reg(1, &mut h), 0x1040);
+    // No skip after the last row.
+    assert_eq!(rsp.read_reg(1, &mut h), 0x1030);
     assert_eq!(rsp.read_reg(2, &mut h), 0x0100_0FF8);
     assert_eq!(rsp.read_reg(3, &mut h), 0x0100_0FF8);
     assert_eq!(rsp.read_reg(4, &mut h) & (status::DMA_BUSY | status::DMA_FULL), 0);
@@ -1280,7 +1282,9 @@ fn reset_clears_state() {
 /// Addresses written while a transfer is running belong to the next request,
 /// even if the running transfer completes before the length register is
 /// written (F3DZEX queues its display-list fetch behind an output flush this
-/// way); unwritten registers still continue from the finished transfer.
+/// way). A register that is not rewritten keeps the value last written to
+/// it; it does not continue from where the finished transfer stopped
+/// (krom's DMAAlignment-SP tests).
 #[test]
 fn dma_addresses_written_while_busy_survive_completion() {
     let (mut rsp, mut h) = setup();
@@ -1300,11 +1304,13 @@ fn dma_addresses_written_while_busy_survive_completion() {
     assert_eq!(&rsp.mem()[0x920..0x940], &h.rdram[0x5000..0x5020]);
     assert_eq!(&h.rdram[0x8000..0x8020], &rsp.mem()[0x200..0x220]);
 
-    // Only DRAM_ADDR rewritten: MEM_ADDR continues after the last transfer.
-    rsp.write_reg(1, 0x5000, &mut h);
+    // Only DRAM_ADDR rewritten: MEM_ADDR starts again at the written 0x920.
+    rsp.write_reg(1, 0x5010, &mut h);
     rsp.write_reg(2, 0x7, &mut h);
     finish_dma(&mut rsp, &mut h);
-    assert_eq!(&rsp.mem()[0x940..0x948], &h.rdram[0x5000..0x5008]);
+    assert_eq!(&rsp.mem()[0x920..0x928], &h.rdram[0x5010..0x5018]);
+    assert_eq!(&rsp.mem()[0x940..0x948], &[0u8; 8]);
+    assert_eq!(rsp.read_reg(0, &mut h), 0x928);
 }
 
 // ------------------------------------------- multiply reference (48-bit i64)
