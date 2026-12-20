@@ -115,9 +115,13 @@ impl Renderer {
         self.tm16(0x800 + (idx & 0xFF) * 8)
     }
 
+    /// Palette entry `idx`, read from its copy `copy` (0..=3). Every entry
+    /// is four 16-bit words wide; LoadTLUT writes the colour to all four,
+    /// but the texture filter reads a different copy for each of its
+    /// texels, which shows when the palette got there some other way.
     #[inline(always)]
-    fn tlut(&self, idx: u32) -> [i32; 4] {
-        let v = self.tlut_raw(idx);
+    fn tlut(&self, idx: u32, copy: u32) -> [i32; 4] {
+        let v = self.tm16(0x800 + (idx & 0xFF) * 8 + (copy & 3) * 2);
         if self.om.tlut_ia {
             ia16(v)
         } else {
@@ -160,6 +164,20 @@ impl Renderer {
             let swap = if row & 1 != 0 { 4 } else { 0 };
             let drow = tb.wrapping_add(row.wrapping_mul(line));
             let srow = t.wrapping_mul(width);
+            if tile.fmt == 1 {
+                // YUV tile: the bytes at even offsets (U, V) go to the lower
+                // half of TMEM, the ones at odd offsets (Y) to the upper
+                // half, so a row of 8 texels is one 64-bit word in each.
+                let bits = 4u32 << img.size;
+                let bytes = (n * bits).div_ceil(8);
+                let src = img.addr.wrapping_add(srow.wrapping_add(s0).wrapping_mul(bits) / 8);
+                for j in 0..bytes {
+                    let a = (((drow + j / 2) ^ swap) & 0x7FF) as usize;
+                    let v = m.rd8(src.wrapping_add(j));
+                    self.tmem[if j & 1 == 0 { a } else { a | 0x800 }] = v;
+                }
+                continue;
+            }
             match img.size {
                 0 => {
                     // 4-bit: copy whole bytes (s0 is expected to be even).
@@ -221,6 +239,23 @@ impl Renderer {
         let img = self.tex_img;
         let tb = self.tiles[ti].tmem as u32 * 8;
         let first = tl.wrapping_mul(img.width).wrapping_add(sl);
+        if self.tiles[ti].fmt == 1 {
+            // YUV tile: split as in load_tile.
+            let bits = 4u32 << img.size;
+            let src = img.addr.wrapping_add(first.wrapping_mul(bits) / 8);
+            let words = ((n * bits).div_ceil(64)).min(1024);
+            let mut t = 0u32;
+            for wi in 0..words {
+                let swap = if t & 0x800 != 0 { 4 } else { 0 };
+                for b in 0..8 {
+                    let a = (((tb + wi * 4 + b / 2) ^ swap) & 0x7FF) as usize;
+                    let v = m.rd8(src.wrapping_add(wi * 8 + b));
+                    self.tmem[if b & 1 == 0 { a } else { a | 0x800 }] = v;
+                }
+                t = t.wrapping_add(dxt);
+            }
+            return;
+        }
         if img.size == 3 {
             let src = img.addr.wrapping_add(first.wrapping_mul(4));
             for j in 0..n.min(1024) {
@@ -333,10 +368,25 @@ impl Renderer {
         (tb, if t & 1 != 0 { 4 } else { 0 })
     }
 
+    /// YUV texel: Y is one byte per texel in the upper half of TMEM, U and
+    /// V one 16-bit word per texel pair in the lower half (see the YUV
+    /// split in the loaders). `sc` is the column the chroma pair is taken
+    /// from; the filter's right-hand texels take it one column further.
+    #[inline(always)]
+    fn texel_yuv(&self, tb: u32, swap: u32, s: i32, sc: i32) -> [i32; 4] {
+        let tm = &self.tmem;
+        let ya = (tb.wrapping_add(s as u32) ^ swap) & 0x7FF;
+        let ca = ((tb.wrapping_add(sc as u32) & !1) ^ swap) & 0x7FE;
+        let y = tm[(ya | 0x800) as usize] as i32;
+        let u = tm[ca as usize] as i32 - 128;
+        let v = tm[ca as usize + 1] as i32 - 128;
+        [u, v, y, y]
+    }
+
     /// Fetch and decode one texel of kind `K` at column `s` of the row
     /// `(tb, swap)` from [`Rdp::tex_row`].
     #[inline(always)]
-    fn texel<const K: u8>(&self, palette: u8, tb: u32, swap: u32, s: i32) -> [i32; 4] {
+    fn texel<const K: u8>(&self, palette: u8, tb: u32, swap: u32, s: i32, copy: u32) -> [i32; 4] {
         let s = s as u32;
         let tm = &self.tmem;
         match K {
@@ -346,7 +396,7 @@ impl Renderer {
                 let b = tm[a as usize] as u32;
                 let nib = if s & 1 == 0 { b >> 4 } else { b & 0xF };
                 match K {
-                    K4_TLUT => self.tlut(((palette as u32) << 4) | nib),
+                    K4_TLUT => self.tlut(((palette as u32) << 4) | nib, copy),
                     K4_IA => {
                         let i = nib >> 1;
                         let i8 = ((i << 5) | (i << 2) | (i >> 1)) as i32;
@@ -361,7 +411,7 @@ impl Renderer {
                 let a = (tb.wrapping_add(s) ^ swap) & amask;
                 let b = tm[a as usize] as u32;
                 match K {
-                    K8_TLUT => self.tlut(b),
+                    K8_TLUT => self.tlut(b, copy),
                     K8_IA => {
                         let i = ((b >> 4) * 17) as i32;
                         [i, i, i, ((b & 0xF) * 17) as i32]
@@ -369,20 +419,13 @@ impl Renderer {
                     _ => [b as i32; 4],
                 }
             }
-            K16_YUV => {
-                // YUV16: texel pairs stored as U Y0 V Y1.
-                let a = ((tb.wrapping_add((s & !1).wrapping_mul(2)) ^ swap) & 0xFFC) as usize;
-                let u = tm[a] as i32 - 128;
-                let v = tm[a + 2] as i32 - 128;
-                let y = tm[a + 1 + ((s & 1) as usize) * 2] as i32;
-                [u, v, y, y]
-            }
+            K16_YUV => self.texel_yuv(tb, swap, s as i32, s as i32),
             K16_TLUT | K16_IA | K16_RGBA => {
                 let amask = if K == K16_TLUT { 0x7FF } else { 0xFFF };
                 let a = (tb.wrapping_add(s.wrapping_mul(2)) ^ swap) & amask;
                 let v = self.tm16(a);
                 match K {
-                    K16_TLUT => self.tlut(v >> 8),
+                    K16_TLUT => self.tlut(v >> 8, copy),
                     K16_IA => ia16(v),
                     _ => rgba16(v),
                 }
@@ -438,13 +481,19 @@ impl Renderer {
     /// "convert" path). Input r,g are signed (U,V), b is Y.
     #[inline]
     pub(crate) fn convert(&self, c: [i32; 4]) -> [i32; 4] {
-        let k = &self.k;
+        // The coefficients act as 2k+1 over 256; the results are 9-bit
+        // values in the combiner's range (-128..=383), not clamped here.
+        let k = |i: usize| self.k[i] * 2 + 1;
         let (u, v, y) = (c[0], c[1], c[2]);
+        let nine = |v: i32| {
+            let v = v & 0x1FF;
+            if v >= 0x180 { v - 0x200 } else { v }
+        };
         [
-            (y + ((k[0] * v + 0x40) >> 7)).clamp(0, 255),
-            (y + ((k[1] * u + k[2] * v + 0x40) >> 7)).clamp(0, 255),
-            (y + ((k[3] * u + 0x40) >> 7)).clamp(0, 255),
-            y.clamp(0, 255),
+            nine(y + ((k(0) * v + 0x80) >> 8)),
+            nine(y + ((k(1) * u + k(2) * v + 0x80) >> 8)),
+            nine(y + ((k(3) * u + 0x80) >> 8)),
+            nine(y),
         ]
     }
 
@@ -475,27 +524,44 @@ impl Renderer {
 
     #[inline(always)]
     fn sample_k<const K: u8>(&self, tile: &Tile, c: (i32, i32, i32, i32, i32, i32), filter: bool) -> [i32; 4] {
+        if K == K16_YUV {
+            return self.sample_yuv(tile, c, filter);
+        }
         let (s0, s1, sf, t0, t1, tf) = c;
         let p = tile.palette;
         let (rb0, sw0) = Self::tex_row(tile, t0);
+        // The four-texel path is taken for 2x2 sampling and whenever the
+        // palette is on; with point sampling all four are the same texel.
+        let quad = self.om.bilerp_sample || self.om.en_tlut;
+        let upper = quad && sf + tf >= 32;
+        let (s1, t1) = if self.om.bilerp_sample { (s1, t1) } else { (s0, t0) };
         if !filter {
-            return self.convert(self.texel::<K>(p, rb0, sw0, s0));
+            // Without the filter the upper triangle takes the far texel.
+            return if upper {
+                let (rb1, sw1) = Self::tex_row(tile, t1);
+                self.convert(self.texel::<K>(p, rb1, sw1, s1, 0))
+            } else {
+                self.convert(self.texel::<K>(p, rb0, sw0, s0, 0))
+            };
         }
-        let c0 = self.texel::<K>(p, rb0, sw0, s0);
-        if !self.om.bilerp_sample || (sf == 0 && tf == 0) {
-            return c0;
+        // Texel n reads palette copy n, in reverse order in the upper
+        // triangle.
+        let x = if upper { 3 } else { 0 };
+        if !quad || (sf == 0 && tf == 0) {
+            return self.texel::<K>(p, rb0, sw0, s0, 0);
         }
+        let c0 = self.texel::<K>(p, rb0, sw0, s0, x);
         let (rb1, sw1) = Self::tex_row(tile, t1);
-        let c1 = self.texel::<K>(p, rb0, sw0, s1);
-        let c2 = self.texel::<K>(p, rb1, sw1, s0);
+        let c1 = self.texel::<K>(p, rb0, sw0, s1, 1 ^ x);
+        let c2 = self.texel::<K>(p, rb1, sw1, s0, 2 ^ x);
         let mut out = [0i32; 4];
         if self.om.mid_texel && sf == 16 && tf == 16 {
-            let c3 = self.texel::<K>(p, rb1, sw1, s1);
+            let c3 = self.texel::<K>(p, rb1, sw1, s1, 3 ^ x);
             for i in 0..4 {
                 out[i] = (c0[i] + c1[i] + c2[i] + c3[i] + 2) >> 2;
             }
         } else if sf + tf >= 32 {
-            let c3 = self.texel::<K>(p, rb1, sw1, s1);
+            let c3 = self.texel::<K>(p, rb1, sw1, s1, 3 ^ x);
             let (is, it) = (32 - sf, 32 - tf);
             for i in 0..4 {
                 out[i] = c3[i] + ((is * (c2[i] - c3[i]) + it * (c1[i] - c3[i]) + 16) >> 5);
@@ -506,5 +572,41 @@ impl Renderer {
             }
         }
         out
+    }
+
+    /// YUV tiles. Chroma has half the horizontal resolution, so U and V
+    /// are filtered with their own fraction and triangle choice.
+    fn sample_yuv(&self, tile: &Tile, c: (i32, i32, i32, i32, i32, i32), filter: bool) -> [i32; 4] {
+        let (s0, s1, sf, t0, t1, tf) = c;
+        let (rb0, sw0) = Self::tex_row(tile, t0);
+        if !self.om.bilerp_sample {
+            let q = self.texel_yuv(rb0, sw0, s0, s0);
+            return if filter { q } else { self.convert(q) };
+        }
+        let sd = s1 - s0;
+        let (rb1, sw1) = Self::tex_row(tile, t1);
+        let q0 = self.texel_yuv(rb0, sw0, s0, s0);
+        let q1 = self.texel_yuv(rb0, sw0, s1, s1 + sd);
+        let q2 = self.texel_yuv(rb1, sw1, s0, s0);
+        let q3 = self.texel_yuv(rb1, sw1, s1, s1 + sd);
+        let sfc = (sf >> 1) | ((s0 & 1) << 4);
+        let upper = sf + tf >= 32;
+        let upper_c = sfc + tf >= 32;
+        if !filter {
+            let y = if upper { q3[2] } else { q0[2] };
+            let uv = if upper_c { q3 } else { q0 };
+            return self.convert([uv[0], uv[1], y, y]);
+        }
+        let mid = self.om.mid_texel && tf == 16;
+        let mix = |i: usize, f: i32, up: bool| -> i32 {
+            if mid && f == 16 {
+                (q0[i] + q1[i] + q2[i] + q3[i] + 2) >> 2
+            } else if up {
+                q3[i] + (((32 - f) * (q2[i] - q3[i]) + (32 - tf) * (q1[i] - q3[i]) + 16) >> 5)
+            } else {
+                q0[i] + ((f * (q1[i] - q0[i]) + tf * (q2[i] - q0[i]) + 16) >> 5)
+            }
+        };
+        [mix(0, sfc, upper_c), mix(1, sfc, upper_c), mix(2, sf, upper), mix(3, sf, upper)]
     }
 }
