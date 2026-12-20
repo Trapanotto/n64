@@ -95,12 +95,23 @@ impl Vi {
         let (xs, ys) = (r[12] & 0xFFF, r[13] & 0xFFF);
         let hv = he.saturating_sub(hs);
         let vv = ve.saturating_sub(vs);
-        let mut w = (hv * xs) >> 10;
-        let mut h = ((vv >> 1) * ys) >> 10;
+        // The picture is the part of the TV window that H_VIDEO / V_VIDEO
+        // enable. The window is 640 pixels by 240 lines per field on NTSC
+        // (H 108..748, V 34..514 half-lines) and 640 by 288 on PAL
+        // (H 128..768, V 44..620); the frame is that window in framebuffer
+        // pixels. libultra's NTSC modes start at half-line 37 and end at
+        // 511: 237 lines, one line down, the rest of the window is black.
         // Y_SCALE already spans the whole source image (0x800 for 480i), so
         // interlace must not double the height again.
-        h = (h + 7) & !7;
-        let valid = w >= 1 && h >= 1;
+        let pal = (r[6] & 0x3FF) > 550;
+        let (h0, v0, vlines) = if pal { (128i32, 44i32, 288u32) } else { (108, 34, 240) };
+        let aw = ((hv * xs) >> 10) as i32;
+        let ah = (((vv >> 1) * ys) >> 10) as i32;
+        let x0 = ((hs as i32 - h0) * xs as i32) >> 10;
+        let y0 = (((vs as i32 - v0) >> 1) * ys as i32) >> 10;
+        let mut w = (640 * xs) >> 10;
+        let mut h = (vlines * ys) >> 10;
+        let valid = aw >= 1 && ah >= 1 && w >= 1 && h >= 1;
         if !valid {
             w = 320;
             h = 240;
@@ -129,15 +140,21 @@ impl Vi {
         // the RDP still has to render into them).
         let len = ram.len();
         let lo = origin.min(len);
-        let hi = (origin + ((h as usize - 1) * stride + w as usize) * bpp).min(len).max(lo);
+        let hi = (origin + ((ah as usize - 1) * stride + aw as usize) * bpp).min(len).max(lo);
         let rdram = ram.slice(lo, hi - lo);
         let mut o = 0usize;
-        for y in 0..h as usize {
-            let row = origin + y * stride * bpp;
-            for x in 0..w as usize {
-                let a = row + x * bpp;
+        for fy in 0..h as i32 {
+            let sy = fy - y0;
+            let row = origin.wrapping_add((sy.max(0) as usize) * stride * bpp);
+            for fx in 0..w as i32 {
+                let sx = fx - x0;
                 let px = &mut self.frame[o..o + 4];
                 o += 4;
+                if sy < 0 || sy >= ah || sx < 0 || sx >= aw {
+                    px.copy_from_slice(&[0, 0, 0, 255]);
+                    continue;
+                }
+                let a = row + sx as usize * bpp;
                 if a + bpp > len {
                     px.copy_from_slice(&[0, 0, 0, 255]);
                     continue;

@@ -268,7 +268,12 @@ fn vi_frame_conversion() {
     s.rdram.bytes_mut()[1] = 0x01; // pure red, 5551
     s.service_at(4_000_000);
     assert_eq!((s.vi.width, s.vi.height), (320, 240));
-    assert_eq!(&s.vi.frame[..4], &[255, 0, 0, 255]);
+    // V start 0x25 is one line below the top of the NTSC window (0x22):
+    // the first line is black, the framebuffer starts on the second, and
+    // only 237 of its lines are shown.
+    assert_eq!(&s.vi.frame[..4], &[0, 0, 0, 255]);
+    assert_eq!(&s.vi.frame[320 * 4..320 * 4 + 4], &[255, 0, 0, 255]);
+    assert_eq!(&s.vi.frame[238 * 320 * 4..238 * 320 * 4 + 4], &[0, 0, 0, 255]);
     assert_eq!(s.vi.frame.len(), 320 * 240 * 4);
     s.write_u32(0x0440_0000, 0); // blank
     s.service_at(8_000_000);
